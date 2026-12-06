@@ -1,0 +1,535 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 可选：为已存在的 Release Tag 补传资产
+        required: false
+        type: string
+      allow_unsigned:
+        description: 允许在普通 Release 上传未签名/ad-hoc 开发资产
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release Please
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  source:
+    name: Resolve Release Commit
+    needs: release-please
+    if: always() && (needs.release-please.outputs.release_created == 'true' || inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+      - id: resolve
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"
+          gh release view "$RELEASE_TAG" >/dev/null
+          if [[ "$RELEASE_TAG" == -* ]]; then
+            echo "Release Tag 不能以 - 开头" >&2
+            exit 1
+          fi
+          if [[ "$ALLOW_UNSIGNED" == true && "$RELEASE_TAG" != *-dev ]]; then
+            echo "allow_unsigned 仅允许用于名称以 -dev 结尾的开发 Tag" >&2
+            exit 1
+          fi
+          echo "commit=$(git rev-parse 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+
+  quality-gate:
+    name: Require Full CI
+    needs: [release-please, source]
+    if: always() && needs.source.result == 'success'
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_ref: ${{ needs.source.outputs.commit }}
+
+  assets:
+    name: Verify And Upload Development Assets
+    needs: [release-please, source, quality-gate]
+    if: always() && needs.quality-gate.result == 'success'
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Preflight
+        run: |
+          rm -rf dist target/universal-apple-darwin/release/bundle
+          cargo fmt --all -- --check
+          node --check ui/app.js
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Build universal binaries
+        run: ./scripts/build-universal.sh
+      - name: Verify and package
+        run: ./scripts/verify-universal.sh
+      - name: Build macOS installers
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          formal=false
+          if [[ "$MACOS_SIGNING_IDENTITY" != "-" ]]; then formal=true; fi
+          certificate=false
+          password=false
+          if [[ -n "$APPLE_CERTIFICATE" ]]; then certificate=true; fi
+          if [[ -n "$APPLE_CERTIFICATE_PASSWORD" ]]; then password=true; fi
+          if [[ "$formal" != "$certificate" || "$formal" != "$password" ]]; then
+            echo "macOS identity、证书和证书密码必须同时配置" >&2
+            exit 1
+          fi
+          if [[ -n "$APPLE_ID" || -n "$APPLE_PASSWORD" || -n "$APPLE_TEAM_ID" ]]; then
+            if [[ "$formal" != true || -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+              echo "macOS 正式签名与公证配置必须完整" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$formal" == true && ( -z "$APPLE_ID" || -z "$APPLE_PASSWORD" || -z "$APPLE_TEAM_ID" ) ]]; then
+            echo "正式 macOS 发布必须配置完整公证 Secrets" >&2
+            exit 1
+          fi
+          if [[ "$formal" != true && "$ALLOW_UNSIGNED" != true ]]; then
+            echo "普通 Release 要求正式签名；开发资产请显式设置 allow_unsigned" >&2
+            exit 1
+          fi
+          if [[ "$formal" == true ]]; then
+            keychain="$RUNNER_TEMP/rust-aut-verify.keychain"
+            security create-keychain -p "" "$keychain"
+            security set-keychain-settings -lut 21600
+            security unlock-keychain -p "" "$keychain"
+            security default-keychain -s "$keychain"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/rust-aut-verify.p12"
+            security import "$RUNNER_TEMP/rust-aut-verify.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          fi
+          config=$(python3 -c 'import json, os; print(json.dumps({"tauri":{"bundle":{"macOS":{"signingIdentity":os.environ["MACOS_SIGNING_IDENTITY"]}}}}))')
+          npx @tauri-apps/cli@1.5.1 build --ci --target universal-apple-darwin --config "$config" --bundles app,dmg
+      - name: Verify macOS installers
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          shopt -s nullglob
+          apps=(target/universal-apple-darwin/release/bundle/macos/rust-aut.app)
+          dmgs=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          [[ ${#apps[@]} -eq 1 && ${#dmgs[@]} -eq 1 ]]
+          binary="${apps[0]}/Contents/MacOS/rust-aut"
+          archs=$(lipo -archs "$binary")
+          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
+          otool -l "$binary" | grep -Eq 'minos 10\.15|version 10\.15'
+          otool -l "$binary" | grep -Eq 'minos 11\.0|version 11\.0'
+          codesign --verify --strict --deep "${apps[0]}"
+          if [[ "$MACOS_SIGNING_IDENTITY" != "-" ]]; then
+            keychain="$RUNNER_TEMP/rust-aut-verify.keychain"
+            security unlock-keychain -p "" "$keychain"
+            codesign --force --keychain "$keychain" --sign "$MACOS_SIGNING_IDENTITY" dist/rust-aut dist/rust-aut-cli
+            codesign --verify --strict dist/rust-aut
+            codesign --verify --strict dist/rust-aut-cli
+            tar -czf dist/rust-aut-universal-dev.tar.gz -C dist rust-aut-cli rust-aut
+            (cd dist && shasum -a 256 rust-aut-universal-dev.tar.gz > SHA256SUMS)
+            codesign -dv --verbose=4 "${apps[0]}" 2>&1 | grep -F "Authority=$MACOS_SIGNING_IDENTITY"
+            xcrun notarytool submit "${dmgs[0]}" --wait --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+            xcrun stapler staple "${apps[0]}"
+            xcrun stapler staple "${dmgs[0]}"
+            xcrun stapler validate "${apps[0]}"
+            xcrun stapler validate "${dmgs[0]}"
+            spctl --assess --type execute --verbose "${apps[0]}"
+          fi
+          (cd "$(dirname "${dmgs[0]}")" && shasum -a 256 "$(basename "${dmgs[0]}")" > "$(basename "${dmgs[0]}").sha256")
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/rust-aut-universal-dev.tar.gz
+            dist/SHA256SUMS
+            target/universal-apple-darwin/release/bundle/dmg/*
+          if-no-files-found: error
+      - name: Clean up macOS verification keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/rust-aut-verify.keychain" || true
+
+  native-assets:
+    name: Native Development Assets (${{ matrix.name }})
+    needs: [release-please, source, quality-gate]
+    if: always() && needs.quality-gate.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: rust-aut-windows-x64-dev.zip
+            bundles: msi,nsis
+          - name: Linux x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: rust-aut-linux-x64-dev.tar.gz
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.0-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            libx11-dev \
+            libxi-dev \
+            libxtst-dev \
+            libdbus-1-dev \
+            libatspi2.0-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Preflight
+        shell: bash
+        run: |
+          rm -rf dist target/${{ matrix.target }}/release/bundle
+          cargo fmt --all -- --check
+          node --check ui/app.js
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: Build native binaries
+        run: cargo build --release --locked --bins --target ${{ matrix.target }}
+      - name: Validate Windows signing configuration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $hasPfx = -not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_PFX)
+          $hasPassword = -not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_PASSWORD)
+          $hasThumbprint = -not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_THUMBPRINT)
+          if ($hasPfx -ne $hasPassword -or $hasPfx -ne $hasThumbprint) {
+            throw "WINDOWS_SIGNING_PFX、PASSWORD、THUMBPRINT 必须同时配置"
+          }
+          if (-not $hasPfx -and -not [string]::IsNullOrEmpty($env:WINDOWS_TIMESTAMP_URL)) {
+            throw "WINDOWS_TIMESTAMP_URL 需要完整签名配置"
+          }
+          if (-not $hasPfx -and $env:ALLOW_UNSIGNED -ne "true") {
+            throw "普通 Release 要求 Authenticode 签名；开发资产请显式设置 allow_unsigned"
+          }
+      - name: Validate Linux signing configuration
+        if: runner.os == 'Linux'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "$GPG_PRIVATE_KEY" && "$ALLOW_UNSIGNED" != true ]]; then
+            echo "普通 Release 要求 Linux GPG 签名；开发资产请显式设置 allow_unsigned" >&2
+            exit 1
+          fi
+          if [[ -n "$GPG_PRIVATE_KEY" && -z "$GPG_PASSPHRASE" ]] || [[ -z "$GPG_PRIVATE_KEY" && -n "$GPG_PASSPHRASE" ]]; then
+            echo "GPG_PRIVATE_KEY 与 GPG_PASSPHRASE 必须同时配置" >&2
+            exit 1
+          fi
+      - name: Import Windows signing certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
+        run: |
+          if (-not $env:WINDOWS_SIGNING_PFX) { exit 0 }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "rust-aut-signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX))
+          $securePassword = ConvertTo-SecureString $env:WINDOWS_SIGNING_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword
+          Remove-Item $pfxPath -Force
+          if ($certificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
+            throw "导入证书指纹与 WINDOWS_SIGNING_THUMBPRINT 不一致"
+          }
+      - name: Build platform installers
+        shell: bash
+        env:
+          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          config=$(node -e 'const windows = {}; const thumbprint = process.env.WINDOWS_SIGNING_THUMBPRINT; if (thumbprint) { windows.digestAlgorithm = "sha256"; windows.certificateThumbprint = thumbprint; } if (process.env.WINDOWS_TIMESTAMP_URL) windows.timestampUrl = process.env.WINDOWS_TIMESTAMP_URL; console.log(JSON.stringify({tauri:{bundle:{windows}}}));')
+          npx @tauri-apps/cli@1.5.1 build --ci --target ${{ matrix.target }} --config "$config" --bundles ${{ matrix.bundles }}
+      - name: Verify Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
+        run: |
+          $msi = @(Get-ChildItem "target/${{ matrix.target }}/release/bundle/msi/*.msi")
+          $nsis = @(Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis/*.exe")
+          if ($msi.Count -ne 1 -or $nsis.Count -ne 1) { throw "必须恰好生成一个当前版本的 MSI 和 NSIS 安装包" }
+          foreach ($asset in @($msi + $nsis)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $asset.FullName).Hash.ToLower()
+            "$hash  $($asset.Name)`n" | Set-Content -NoNewline -Encoding ASCII "$($asset.FullName).sha256"
+          }
+          if ($env:WINDOWS_SIGNING_PFX) {
+            foreach ($asset in @($msi + $nsis)) {
+              $signature = Get-AuthenticodeSignature $asset.FullName
+              if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
+                throw "安装包签名校验失败: $($asset.FullName)"
+              }
+            }
+          }
+      - name: Verify Linux installers
+        if: runner.os == 'Linux'
+        run: |
+          shopt -s nullglob
+          debs=(target/${{ matrix.target }}/release/bundle/deb/*.deb)
+          appimages=(target/${{ matrix.target }}/release/bundle/appimage/*.AppImage)
+          [[ ${#debs[@]} -eq 1 && ${#appimages[@]} -eq 1 ]]
+          for asset in "${debs[@]}" "${appimages[@]}"; do
+            (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
+          done
+      - name: Package Windows assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ($env:WINDOWS_SIGNING_PFX) {
+            $certificate = Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $env:WINDOWS_SIGNING_THUMBPRINT | Select-Object -First 1
+            if (-not $certificate) { throw "未找到 Windows 签名证书" }
+            foreach ($binary in @("target/${{ matrix.target }}/release/rust-aut-cli.exe", "target/${{ matrix.target }}/release/rust-aut.exe")) {
+              $parameters = @{ FilePath = $binary; Certificate = $certificate; HashAlgorithm = "SHA256" }
+              if ($env:WINDOWS_TIMESTAMP_URL) { $parameters.TimestampServer = $env:WINDOWS_TIMESTAMP_URL }
+              Set-AuthenticodeSignature @parameters | Out-Null
+              $signature = Get-AuthenticodeSignature $binary
+              if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
+                throw "便携二进制签名校验失败: $binary"
+              }
+            }
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path `
+            target/${{ matrix.target }}/release/rust-aut-cli.exe, `
+            target/${{ matrix.target }}/release/rust-aut.exe `
+            -DestinationPath dist/${{ matrix.archive }}
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/${{ matrix.archive }}").Hash.ToLower()
+          "$hash  ${{ matrix.archive }}`n" | Set-Content -NoNewline -Encoding ASCII "dist/${{ matrix.archive }}.sha256"
+      - name: Package Linux assets
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.archive }}" -C "target/${{ matrix.target }}/release" rust-aut-cli rust-aut
+          (cd dist && sha256sum "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256")
+      - name: Sign Linux assets
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "$GPG_PRIVATE_KEY" ]]; then exit 0; fi
+          mkdir -p ~/.gnupg
+          chmod 700 ~/.gnupg
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --armor --export > dist/release-public-key.asc
+          for asset in "dist/${{ matrix.archive }}" target/${{ matrix.target }}/release/bundle/deb/*.deb target/${{ matrix.target }}/release/bundle/appimage/*.AppImage; do
+            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --armor --detach-sign "$asset"
+            gpg --batch --verify "$asset.asc" "$asset"
+          done
+      - name: Collect native assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*
+            target/${{ matrix.target }}/release/bundle/msi/*
+            target/${{ matrix.target }}/release/bundle/nsis/*
+            target/${{ matrix.target }}/release/bundle/deb/*
+            target/${{ matrix.target }}/release/bundle/appimage/*
+          if-no-files-found: error
+
+  upload-assets:
+    name: Upload Verified Release Assets
+    needs: [release-please, source, quality-gate, assets, native-assets]
+    if: always() && needs.quality-gate.result == 'success' && needs.assets.result == 'success' && needs.native-assets.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+      - name: Verify release tag commit
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+          EXPECTED_COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          actual=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          [[ "$actual" == "$EXPECTED_COMMIT" ]]
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release-artifacts/macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: release-artifacts/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: release-artifacts/linux
+      - name: Preflight release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          shopt -s nullglob
+          mac_dmg=(release-artifacts/macos/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          win_msi=(release-artifacts/windows/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi)
+          win_nsis=(release-artifacts/windows/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe)
+          linux_deb=(release-artifacts/linux/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          linux_appimage=(release-artifacts/linux/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage)
+          [[ ${#mac_dmg[@]} -eq 1 && ${#win_msi[@]} -eq 1 && ${#win_nsis[@]} -eq 1 ]]
+          [[ ${#linux_deb[@]} -eq 1 && ${#linux_appimage[@]} -eq 1 ]]
+          test -f release-artifacts/windows/dist/rust-aut-windows-x64-dev.zip
+          test -f release-artifacts/linux/dist/rust-aut-linux-x64-dev.tar.gz
+          for payload in "${mac_dmg[0]}" "${win_msi[0]}" "${win_nsis[0]}" "${linux_deb[0]}" "${linux_appimage[0]}" \
+            release-artifacts/windows/dist/rust-aut-windows-x64-dev.zip \
+            release-artifacts/linux/dist/rust-aut-linux-x64-dev.tar.gz; do
+            test -s "$payload.sha256"
+          done
+          if [[ "$ALLOW_UNSIGNED" == true ]]; then
+            test -s release-artifacts/macos/dist/rust-aut-universal-dev.tar.gz
+            test -s release-artifacts/macos/dist/SHA256SUMS
+          else
+            test -s "${linux_deb[0]}.asc"
+            test -s "${linux_appimage[0]}.asc"
+            test -s release-artifacts/linux/dist/rust-aut-linux-x64-dev.tar.gz.asc
+            export GNUPGHOME="$RUNNER_TEMP/release-gnupg"
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            gpg --batch --import release-artifacts/linux/dist/release-public-key.asc
+            gpg --batch --verify "${linux_deb[0]}.asc" "${linux_deb[0]}"
+            gpg --batch --verify "${linux_appimage[0]}.asc" "${linux_appimage[0]}"
+            gpg --batch --verify release-artifacts/linux/dist/rust-aut-linux-x64-dev.tar.gz.asc release-artifacts/linux/dist/rust-aut-linux-x64-dev.tar.gz
+          fi
+          while IFS= read -r checksum; do
+            (cd "$(dirname "$checksum")" && shasum -a 256 -c "$(basename "$checksum")")
+          done < <(find release-artifacts -type f \( -name '*.sha256' -o -name 'SHA256SUMS' \) -print)
+          mapfile -d '' assets < <(find release-artifacts -type f -print0)
+          if [[ "$ALLOW_UNSIGNED" != true ]]; then
+            filtered=()
+            for asset in "${assets[@]}"; do
+              case "$asset" in
+                release-artifacts/macos/dist/rust-aut-universal-dev.tar.gz|release-artifacts/macos/dist/SHA256SUMS) ;;
+                *) filtered+=("$asset") ;;
+              esac
+            done
+            assets=("${filtered[@]}")
+          fi
+          [[ ${#assets[@]} -gt 0 ]]
+          if [[ "$ALLOW_UNSIGNED" == true ]]; then
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/existing-assets"
+            while IFS= read -r asset; do
+              name=$(basename "$asset")
+              if grep -Fxq "$name" "$RUNNER_TEMP/existing-assets"; then
+                echo "开发 Release 已存在同名资产，拒绝部分覆盖: $name" >&2
+                exit 1
+              fi
+            done < <(printf '%s\n' "${assets[@]}")
+          fi
+      - name: Upload all verified assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || needs.release-please.outputs.tag_name }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          EXPECTED_COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          remote_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          [[ "$remote_commit" == "$EXPECTED_COMMIT" ]]
+          mapfile -d '' assets < <(find release-artifacts -type f -print0)
+          if [[ "$ALLOW_UNSIGNED" != true ]]; then
+            filtered=()
+            for asset in "${assets[@]}"; do
+              case "$asset" in
+                release-artifacts/macos/dist/rust-aut-universal-dev.tar.gz|release-artifacts/macos/dist/SHA256SUMS) ;;
+                *) filtered+=("$asset") ;;
+              esac
+            done
+            assets=("${filtered[@]}")
+          fi
+          gh release edit "$RELEASE_TAG" --draft=true
+          if [[ "$ALLOW_UNSIGNED" == true ]]; then
+            gh release upload -- "$RELEASE_TAG" "${assets[@]}"
+          else
+            gh release upload --clobber -- "$RELEASE_TAG" "${assets[@]}"
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false
