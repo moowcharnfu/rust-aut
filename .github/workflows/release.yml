@@ -152,7 +152,7 @@ jobs:
             security import "$RUNNER_TEMP/rust-aut-verify.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           fi
           config=$(python3 -c 'import json, os; print(json.dumps({"tauri":{"bundle":{"macOS":{"signingIdentity":os.environ["MACOS_SIGNING_IDENTITY"]}}}}))')
-          npx @tauri-apps/cli@1.5.1 build --ci --target universal-apple-darwin --config "$config" --bundles app,dmg
+          npx --yes @tauri-apps/cli@1.5.1 build --ci --target universal-apple-darwin --config "$config" --bundles app,dmg
       - name: Verify macOS installers
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
@@ -225,6 +225,8 @@ jobs:
       contents: read
     env:
       ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+      # ubuntu-22.04 不自带 libfuse2，linuxdeploy 自身是 AppImage，需解压运行模式。
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -246,7 +248,8 @@ jobs:
             libxi-dev \
             libxtst-dev \
             libdbus-1-dev \
-            libatspi2.0-dev
+            libatspi2.0-dev \
+            libfuse2
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
@@ -319,7 +322,7 @@ jobs:
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
           config=$(node -e 'const windows = {}; const thumbprint = process.env.WINDOWS_SIGNING_THUMBPRINT; if (thumbprint) { windows.digestAlgorithm = "sha256"; windows.certificateThumbprint = thumbprint; } if (process.env.WINDOWS_TIMESTAMP_URL) windows.timestampUrl = process.env.WINDOWS_TIMESTAMP_URL; console.log(JSON.stringify({tauri:{bundle:{windows}}}));')
-          npx @tauri-apps/cli@1.5.1 build --ci --target ${{ matrix.target }} --config "$config" --bundles ${{ matrix.bundles }}
+          npx --yes @tauri-apps/cli@1.5.1 build --ci --target ${{ matrix.target }} --config "$config" --bundles ${{ matrix.bundles }}
       - name: Verify Windows installers
         if: runner.os == 'Windows'
         shell: pwsh

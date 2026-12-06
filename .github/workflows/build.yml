@@ -1,0 +1,242 @@
+name: Build Installers
+
+# 每次 push main 与每个 PR 都产出三平台安装包（Actions artifact，不写 Release）。
+# 正式发布与签名门禁仍由 release.yml 负责，本流程只保证"随时有可装的包"可下载验证。
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 待打包的提交或引用（留空为当前分支）
+        required: false
+        type: string
+        default: ''
+      publish_dev_release:
+        description: 额外把安装包发布到滚动预发布标签 latest-dev（不签名）
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.source_ref || 'branch' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TAURI_CLI_VERSION: 1.5.1
+  # ubuntu-22.04 起不再自带 libfuse2，而 linuxdeploy 自身是 AppImage；
+  # 该变量让 AppImage 运行时走解压模式，避免打包阶段在挂载点失败。
+  APPIMAGE_EXTRACT_AND_RUN: '1'
+
+jobs:
+  installers:
+    name: Installers (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Intel
+            slug: macos-intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            expect: dmg
+          - name: macOS Apple Silicon
+            slug: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            expect: dmg
+          - name: Windows x64
+            slug: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            expect: msi exe
+          - name: Linux x64
+            slug: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            expect: deb AppImage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.0-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            libx11-dev \
+            libxi-dev \
+            libxtst-dev \
+            libdbus-1-dev \
+            libatspi2.0-dev \
+            libfuse2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "target/${{ matrix.target }}/release/bundle"
+          cargo --version
+          node --version
+          node --check ui/app.js
+      - name: Build installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
+            --ci \
+            --target "${{ matrix.target }}" \
+            --bundles "${{ matrix.bundles }}"
+      - name: Verify installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="target/${{ matrix.target }}/release/bundle"
+          mkdir -p dist
+          for ext in ${{ matrix.expect }}; do
+            found=$(find "$bundle_dir" -type f -name "*.${ext}" | wc -l | tr -d ' ')
+            if [ "$found" -ne 1 ]; then
+              echo "期望恰好 1 个 .${ext}，实际 $found" >&2
+              find "$bundle_dir" -type f 2>/dev/null >&2 || true
+              exit 1
+            fi
+          done
+          # 安装包必须非空：0 字节的 .dmg/.msi/.AppImage 之前就是被绿色状态掩盖过。
+          # -empty 语义就是"长度为 0"，比按块取整的 -size 0 更直白。
+          find "$bundle_dir" -type f -empty \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
+            -o -name '*.deb' -o -name '*.AppImage' \) | tee "$RUNNER_TEMP/empty.txt"
+          if [ -s "$RUNNER_TEMP/empty.txt" ]; then
+            echo "存在空安装包" >&2
+            exit 1
+          fi
+          # 体积入日志，便于人工判断是否异常小（不设硬阈值，避免未来精简构建误报）。
+          find "$bundle_dir" -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
+            -o -name '*.deb' -o -name '*.AppImage' \) -exec ls -l {} +
+          (cd "$bundle_dir" && find . -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
+            -o -name '*.deb' -o -name '*.AppImage' \) -exec sha256sum {} + | sed 's|\./||' \
+            > "$GITHUB_WORKSPACE/dist/SHA256SUMS-${{ matrix.slug }}.txt")
+          cat "dist/SHA256SUMS-${{ matrix.slug }}.txt"
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.slug }}
+          path: |
+            target/${{ matrix.target }}/release/bundle/
+            dist/SHA256SUMS-${{ matrix.slug }}.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  summary:
+    name: Verify Installer Set
+    needs: installers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: all
+      - name: Assert every platform produced installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          check() {
+            local label="$1" dir="$2" ext="$3" want="$4"
+            local got
+            if [ ! -d "$dir" ]; then
+              echo "$label: 缺少产物目录 $dir" >&2
+              fail=1
+              return
+            fi
+            got=$(find "$dir" -type f -name "*.${ext}" | wc -l | tr -d ' ')
+            if [ "$got" -ne "$want" ]; then
+              echo "$label: 期望 $want 个 .${ext}，实际 $got" >&2
+              fail=1
+            else
+              echo "$label: OK ($got .${ext})" >&2
+            fi
+          }
+          check "macOS Intel DMG" all/installers-macos-intel dmg 1
+          check "macOS Apple Silicon DMG" all/installers-macos-aarch64 dmg 1
+          check "Windows MSI" all/installers-windows-x64 msi 1
+          check "Windows NSIS" all/installers-windows-x64 exe 1
+          check "Linux DEB" all/installers-linux-x64 deb 1
+          check "Linux AppImage" all/installers-linux-x64 AppImage 1
+          if [ "$fail" -ne 0 ]; then
+            echo "安装包集合不完整，拒绝通过" >&2
+            exit 1
+          fi
+
+  dev-release:
+    name: Publish Rolling Dev Release
+    needs: [installers, summary]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_dev_release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: staged
+          merge-multiple: false
+      - name: Upload to latest-dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEV_TAG: latest-dev
+        run: |
+          set -euo pipefail
+          # latest-dev 以 -dev 结尾，符合"仅开发标签允许未签名"的发布策略。
+          if ! gh release view "$DEV_TAG" >/dev/null 2>&1; then
+            gh release create "$DEV_TAG" \
+              --title "开发构建 ${DEV_TAG}" \
+              --notes "滚动更新的不签名开发安装包，来自 workflow_dispatch。正式版请走 release.yml。" \
+              --prerelease \
+              --draft
+          fi
+          # 先清空旧资产，避免同一标签堆积多轮构建的同名文件。
+          gh release view "$DEV_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/existing.txt" || true
+          while IFS= read -r asset; do
+            [ -n "$asset" ] && gh release delete-asset "$DEV_TAG" "$asset" --yes || true
+          done < "$RUNNER_TEMP/existing.txt"
+          payloads=()
+          while IFS= read -r file; do
+            payloads+=("$file")
+          done < <(find staged -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
+            -o -name '*.deb' -o -name '*.AppImage' -o -name 'SHA256SUMS-*.txt' \) | sort)
+          if [ "${#payloads[@]}" -eq 0 ]; then
+            echo "未找到任何安装包" >&2
+            exit 1
+          fi
+          printf '%s\n' "${payloads[@]}"
+          gh release upload "$DEV_TAG" "${payloads[@]}" --clobber
+          # 上传全部成功后才解除草稿可见性，避免半截发布。
+          gh release edit "$DEV_TAG" --draft=false
