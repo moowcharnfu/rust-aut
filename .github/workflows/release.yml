@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-release-${{ github.ref }}-${{ inputs.release_tag || inputs.source_ref || 'build' }}
+  group: ci-release-${{ github.ref }}-${{ github.event.inputs.release_tag || github.event.inputs.source_ref || 'build' }}
   # 标签运行会写 Release，不允许被后续 push 取消。
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
@@ -520,7 +520,10 @@ jobs:
   publish:
     name: Publish Release Assets
     needs: [checks, msrv, installers]
-    if: env.RELEASE_TAG != ''
+    # job 级 if 不能引用 env 上下文（只有 step 级可以）；这里用真值判断而非
+    # "!= ''"，因为非 dispatch 事件里 github.event.inputs.release_tag 是 null，
+    # 而 null != '' 在表达式里成立，会让每次 push 都误触发发布。
+    if: ${{ github.ref_type == 'tag' || github.event.inputs.release_tag }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
