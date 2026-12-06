@@ -1,0 +1,430 @@
+use std::cell::RefCell;
+use std::fmt;
+
+use anyhow::Result;
+use windows::core::{Interface, BOOL};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
+    UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+};
+
+unsafe fn pid_for_element(raw: &IUIAutomationElement, fallback: i32) -> i32 {
+    raw.CurrentProcessId()
+        .ok()
+        .or_else(|| {
+            raw.CurrentNativeWindowHandle()
+                .ok()
+                .map(|hwnd| pid_for_hwnd(HWND(hwnd.0 as *mut _)))
+        })
+        .unwrap_or(fallback)
+}
+
+#[derive(Clone, Debug)]
+pub struct AXElement {
+    raw: IUIAutomationElement,
+    pid: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AXError {
+    NoValue,
+    AttributeUnsupported(String),
+    ParameterizedAttributeUnsupported(String),
+    NotImplemented,
+    InvalidUIElement,
+    CannotComplete,
+    ActionUnsupported(String),
+    Failed(String),
+}
+
+impl fmt::Display for AXError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoValue => write!(formatter, "no value"),
+            Self::AttributeUnsupported(name) => write!(formatter, "attribute unsupported: {name}"),
+            Self::ParameterizedAttributeUnsupported(name) => {
+                write!(formatter, "parameterized attribute unsupported: {name}")
+            }
+            Self::NotImplemented => write!(formatter, "not implemented"),
+            Self::InvalidUIElement => write!(formatter, "invalid UI element"),
+            Self::CannotComplete => write!(formatter, "cannot complete"),
+            Self::ActionUnsupported(action) => write!(formatter, "action unsupported: {action}"),
+            Self::Failed(message) => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for AXError {}
+
+impl From<windows::core::Error> for AXError {
+    fn from(error: windows::core::Error) -> Self {
+        if error.code().0 == UIA_E_ELEMENTNOTAVAILABLE as i32 {
+            Self::InvalidUIElement
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AXPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AXSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COM: RefCell<Option<ComGuard>> = const { RefCell::new(None) };
+}
+
+fn ensure_com() -> Result<(), AXError> {
+    COM.with(|slot| {
+        if slot.borrow().is_some() {
+            return Ok(());
+        }
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result.is_err() && result != RPC_E_CHANGED_MODE {
+            return Err(AXError::Failed(format!("CoInitializeEx 失败: {result:?}")));
+        }
+        *slot.borrow_mut() = Some(ComGuard(result.is_ok()));
+        Ok(())
+    })
+}
+
+fn automation() -> Result<IUIAutomation, AXError> {
+    ensure_com()?;
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(AXError::from)?;
+    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+        unsafe {
+            let _ = uia2.SetConnectionTimeout(500);
+            let _ = uia2.SetTransactionTimeout(500);
+        }
+    }
+    Ok(uia)
+}
+
+fn pid_for_hwnd(hwnd: HWND) -> i32 {
+    let mut pid = 0_u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid as i32
+}
+
+unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
+    let windows = &mut *(parameter.0 as *mut Vec<HWND>);
+    if IsWindowVisible(hwnd).as_bool() {
+        windows.push(hwnd);
+    }
+    BOOL(1)
+}
+
+fn window_for_pid(pid: i32) -> Option<HWND> {
+    let mut windows = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        );
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    windows
+        .into_iter()
+        .filter(|hwnd| pid_for_hwnd(*hwnd) == pid)
+        .min_by_key(|hwnd| if *hwnd == foreground { 0 } else { 1 })
+}
+
+fn window_title(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let mut current = element.clone();
+        for _ in 0..32 {
+            if current.CurrentControlType().ok() == Some(UIA_WindowControlTypeId) {
+                let title = current.CurrentName().ok()?.to_string();
+                return (!title.is_empty()).then_some(title);
+            }
+            let walker = automation().ok()?.RawViewWalker().ok()?;
+            current = walker.GetParentElement(&current).ok()?;
+        }
+        None
+    }
+}
+
+fn role_name(element: &IUIAutomationElement) -> Result<String, AXError> {
+    let control_type = unsafe { element.CurrentControlType() }?;
+    let password = unsafe { element.CurrentIsPassword() };
+    if password.as_ref().is_ok_and(|value| value.as_bool()) {
+        return Ok("AXSecureTextField".to_owned());
+    }
+    if control_type.0 == 50004 {
+        let _ = password?;
+        return Ok("AXTextField".to_owned());
+    }
+    Ok(if control_type == UIA_ButtonControlTypeId {
+        "AXButton"
+    } else if control_type == UIA_WindowControlTypeId {
+        "AXWindow"
+    } else if control_type.0 == 50020 {
+        "AXText"
+    } else if control_type.0 == 50008 {
+        "AXList"
+    } else if control_type.0 == 50025 {
+        "AXGroup"
+    } else if control_type.0 == 50002 {
+        "AXCheckBox"
+    } else if control_type.0 == 50003 {
+        "AXRadioButton"
+    } else if control_type.0 == 50011 {
+        "AXMenuItem"
+    } else if control_type.0 == 50010 {
+        "AXMenu"
+    } else if control_type.0 == 50007 {
+        "AXImage"
+    } else if control_type.0 == 50005 {
+        "AXDocument"
+    } else if control_type.0 == 50033 {
+        "AXSheet"
+    } else if control_type.0 == 50037 {
+        "AXTabGroup"
+    } else {
+        "AXGroup"
+    }
+    .to_owned())
+}
+
+impl AXElement {
+    pub fn system_wide() -> Result<Self, AXError> {
+        let uia = automation()?;
+        let raw = unsafe { uia.GetRootElement() }?;
+        Ok(Self { raw, pid: 0 })
+    }
+
+    pub fn from_pid(pid: i32) -> Result<Self, AXError> {
+        let uia = automation()?;
+        let hwnd = window_for_pid(pid).ok_or(AXError::InvalidUIElement)?;
+        let raw = unsafe { uia.ElementFromHandle(hwnd) }?;
+        Ok(Self { raw, pid })
+    }
+
+    pub fn from_point(x: f64, y: f64) -> Result<Option<Self>, AXError> {
+        let uia = automation()?;
+        let raw = unsafe {
+            uia.ElementFromPoint(POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            })
+        }?;
+        let pid = unsafe { pid_for_element(&raw, 0) };
+        Ok(Some(Self { raw, pid }))
+    }
+
+    pub fn set_timeout(&self, _seconds: f64) -> Result<(), AXError> {
+        Ok(())
+    }
+
+    pub fn pid(&self) -> Result<i32, AXError> {
+        Ok(self.pid)
+    }
+
+    pub fn string_attribute(&self, name: &str) -> Result<Option<String>, AXError> {
+        let value = unsafe {
+            match name {
+                "AXRole" => Some(role_name(&self.raw)?),
+                "AXRoleDescription" | "AXSubrole" => Some(role_name(&self.raw)?),
+                "AXTitle" | "AXName" => Some(self.raw.CurrentName()?.to_string()),
+                "AXIdentifier" => Some(self.raw.CurrentAutomationId()?.to_string()),
+                "AXDescription" | "AXHelp" => {
+                    Some(self.raw.CurrentHelpText().unwrap_or_default().to_string())
+                }
+                "AXWindowTitle" => window_title(&self.raw),
+                "AXValue" => self
+                    .raw
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok()
+                    .map(|pattern| pattern.CurrentValue().map(|value| value.to_string()))
+                    .transpose()
+                    .ok()
+                    .flatten(),
+                _ => return Err(AXError::AttributeUnsupported(name.to_owned())),
+            }
+        };
+        Ok(value)
+    }
+
+    pub fn point_attribute(&self, name: &str) -> Result<Option<AXPoint>, AXError> {
+        if name != "AXPosition" {
+            return Err(AXError::AttributeUnsupported(name.to_owned()));
+        }
+        let rect = unsafe { self.raw.CurrentBoundingRectangle() }?;
+        Ok(Some(AXPoint {
+            x: rect.left as f64,
+            y: rect.top as f64,
+        }))
+    }
+
+    pub fn size_attribute(&self, name: &str) -> Result<Option<AXSize>, AXError> {
+        if name != "AXSize" {
+            return Err(AXError::AttributeUnsupported(name.to_owned()));
+        }
+        let rect = unsafe { self.raw.CurrentBoundingRectangle() }?;
+        Ok(Some(AXSize {
+            width: (rect.right - rect.left) as f64,
+            height: (rect.bottom - rect.top) as f64,
+        }))
+    }
+
+    pub fn element_attribute(&self, name: &str) -> Result<Option<Self>, AXError> {
+        unsafe {
+            match name {
+                "AXParent" => {
+                    let uia = automation()?;
+                    let walker = uia.RawViewWalker()?;
+                    let raw = walker.GetParentElement(&self.raw)?;
+                    let pid = pid_for_element(&raw, self.pid);
+                    Ok(Some(Self { raw, pid }))
+                }
+                "AXFocusedUIElement" => {
+                    let uia = automation()?;
+                    let raw = uia.GetFocusedElement()?;
+                    let pid = pid_for_element(&raw, 0);
+                    Ok(Some(Self { raw, pid }))
+                }
+                "AXChildren" | "AXWindows" => Err(AXError::AttributeUnsupported(name.to_owned())),
+                _ => Err(AXError::AttributeUnsupported(name.to_owned())),
+            }
+        }
+    }
+
+    pub fn attribute_value_count(&self, name: &str) -> Result<usize, AXError> {
+        if name != "AXChildren" && name != "AXWindows" {
+            return Err(AXError::AttributeUnsupported(name.to_owned()));
+        }
+        let uia = automation()?;
+        let walker = unsafe { uia.RawViewWalker() }?;
+        let mut current = unsafe { walker.GetFirstChildElement(&self.raw) };
+        let mut count = 0;
+        while let Ok(element) = current {
+            count += 1;
+            if count > 4_096 {
+                return Err(AXError::InvalidUIElement);
+            }
+            current = unsafe { walker.GetNextSiblingElement(&element) };
+        }
+        Ok(count)
+    }
+
+    pub fn element_array_attribute_range(
+        &self,
+        name: &str,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<Self>, AXError> {
+        if name != "AXChildren" && name != "AXWindows" {
+            return Err(AXError::AttributeUnsupported(name.to_owned()));
+        }
+        let uia = automation()?;
+        let walker = unsafe { uia.RawViewWalker() }?;
+        let mut current = unsafe { walker.GetFirstChildElement(&self.raw) };
+        let mut index = 0;
+        let mut elements = Vec::new();
+        while let Ok(element) = current {
+            if index >= start && elements.len() < count {
+                let pid = unsafe { pid_for_element(&element, self.pid) };
+                elements.push(Self {
+                    raw: element.clone(),
+                    pid,
+                });
+            }
+            index += 1;
+            if index >= start.saturating_add(count) {
+                break;
+            }
+            current = unsafe { walker.GetNextSiblingElement(&element) };
+        }
+        Ok(elements)
+    }
+
+    pub fn action_names(&self) -> Result<Vec<String>, AXError> {
+        let mut actions = Vec::new();
+        if unsafe {
+            self.raw
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok()
+        } {
+            actions.push("AXPress".to_owned());
+        }
+        if unsafe {
+            self.raw
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok()
+        } {
+            actions.push("AXPress".to_owned());
+        }
+        if unsafe {
+            self.raw
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .is_ok()
+        } {
+            actions.push("AXSetValue".to_owned());
+        }
+        Ok(actions)
+    }
+
+    pub fn perform_action(&self, action: &str) -> Result<(), AXError> {
+        if action != "AXPress" {
+            return Err(AXError::ActionUnsupported(action.to_owned()));
+        }
+        if let Ok(pattern) = unsafe {
+            self.raw
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        } {
+            return unsafe { pattern.Invoke() }.map_err(Into::into);
+        }
+        if let Ok(pattern) = unsafe {
+            self.raw
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        } {
+            return unsafe { pattern.Toggle() }.map_err(Into::into);
+        }
+        Err(AXError::ActionUnsupported(action.to_owned()))
+    }
+
+    pub fn attribute_names(&self) -> Result<Vec<String>, AXError> {
+        Ok(vec![
+            "AXRole".to_owned(),
+            "AXTitle".to_owned(),
+            "AXIdentifier".to_owned(),
+            "AXDescription".to_owned(),
+            "AXPosition".to_owned(),
+            "AXSize".to_owned(),
+            "AXWindowTitle".to_owned(),
+        ])
+    }
+}

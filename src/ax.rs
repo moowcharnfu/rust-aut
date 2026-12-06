@@ -1,0 +1,1836 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ax_element::{AXElement, AXError, AXPoint, AXSize};
+use crate::script::{PathPart, Target, WindowFrame};
+use anyhow::{bail, Context, Result};
+
+pub use crate::ax_element::AXElement as Element;
+
+pub const ROLE: &str = "AXRole";
+pub const SUBROLE: &str = "AXSubrole";
+pub const TITLE: &str = "AXTitle";
+pub const IDENTIFIER: &str = "AXIdentifier";
+pub const DESCRIPTION: &str = "AXDescription";
+pub const PLACEHOLDER: &str = "AXPlaceholderValue";
+pub const DOM_IDENTIFIER: &str = "AXDOMIdentifier";
+pub const HELP: &str = "AXHelp";
+pub const POSITION: &str = "AXPosition";
+pub const SIZE: &str = "AXSize";
+pub const PARENT: &str = "AXParent";
+pub const CHILDREN: &str = "AXChildren";
+pub const WINDOWS: &str = "AXWindows";
+const MAX_CHILDREN: usize = 4_096;
+const MAX_WINDOWS: usize = 128;
+const MAX_DEPTH: usize = 64;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTR_READ_ATTEMPTS: usize = 2;
+const ATTR_READ_RETRY_DELAY: Duration = Duration::from_millis(10);
+/// 无窗口参考系时的几何邻近半径，保持历史脚本的评分行为不变。
+const FALLBACK_PROXIMITY_RADIUS: f64 = 300.0;
+/// 邻近半径占窗口对角线的比例，使消歧信号随窗口尺寸同步伸缩。
+const PROXIMITY_RADIUS_RATIO: f64 = 0.12;
+const MIN_PROXIMITY_RADIUS: f64 = 60.0;
+const MAX_PROXIMITY_RADIUS: f64 = 600.0;
+/// 浏览器重排允许增删的匿名包裹层数量；超出则视为不同的目标。
+const MAX_WRAPPER_DELTA: usize = 2;
+const WRAPPER_PENALTY: f64 = 1.0;
+
+#[derive(Clone, Debug)]
+pub struct ElementInfo {
+    pub role: String,
+    pub subrole: Option<String>,
+    pub role_description: Option<String>,
+    pub title: Option<String>,
+    pub identifier: Option<String>,
+    pub description: Option<String>,
+    pub placeholder: Option<String>,
+    pub dom_identifier: Option<String>,
+    pub help: Option<String>,
+    pub point: Option<[f64; 2]>,
+    pub size: Option<[f64; 2]>,
+    pub window_title: Option<String>,
+    pub path: Vec<PathPart>,
+    pub path_truncated: bool,
+}
+
+pub struct Match {
+    pub element: AXElement,
+    pub score: f64,
+    pub center: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusIdentity {
+    pub pid: i32,
+    pub role: String,
+    pub subrole: Option<String>,
+    pub role_description: Option<String>,
+    pub identifier: Option<String>,
+    pub title: Option<String>,
+    pub placeholder: Option<String>,
+    pub dom_identifier: Option<String>,
+    pub help: Option<String>,
+    pub description: Option<String>,
+}
+
+pub fn has_secure_semantics(values: &[&str]) -> bool {
+    values.iter().any(|value| {
+        let value = value.to_ascii_lowercase();
+        [
+            "secure",
+            "password",
+            "passcode",
+            "passphrase",
+            "secret",
+            "密码",
+            "口令",
+            "验证码",
+        ]
+        .iter()
+        .any(|keyword| value.contains(keyword))
+    })
+}
+
+pub fn system_wide() -> Result<AXElement> {
+    let element = AXElement::system_wide().context("无法创建 AXSystemWide 对象")?;
+    element.set_timeout(0.5).context("设置 AX 超时失败")?;
+    Ok(element)
+}
+
+pub fn from_pid(pid: i32) -> Result<AXElement> {
+    let element =
+        AXElement::from_pid(pid).with_context(|| format!("无法创建应用 AXElement，PID={pid}"))?;
+    element.set_timeout(0.5).context("设置 AX 超时失败")?;
+    Ok(element)
+}
+
+pub fn hit_test(x: f64, y: f64) -> Result<Option<AXElement>> {
+    #[cfg(target_os = "macos")]
+    {
+        let system = system_wide()?;
+        let element = system
+            .element_at_position(x as f32, y as f32)
+            .context("AX 坐标命中失败")?;
+        if let Some(element) = &element {
+            element.set_timeout(0.5).context("设置 AX 超时失败")?;
+        }
+        Ok(element)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(AXElement::from_point(x, y)?)
+    }
+}
+
+fn ignorable_error(error: &AXError) -> bool {
+    matches!(
+        error,
+        AXError::NoValue
+            | AXError::AttributeUnsupported(_)
+            | AXError::ParameterizedAttributeUnsupported(_)
+            | AXError::NotImplemented
+    )
+}
+
+/// 瞬时错误：稍后重试有意义（目标进程繁忙、精度不足）。
+#[cfg(target_os = "macos")]
+fn transient_attr_error(error: &AXError) -> bool {
+    matches!(error, AXError::CannotComplete | AXError::NotEnoughPrecision)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn transient_attr_error(error: &AXError) -> bool {
+    matches!(error, AXError::CannotComplete)
+}
+
+/// 致命错误：元素已失效或权限缺失，不能降级为"属性无值"。
+#[cfg(target_os = "macos")]
+fn fatal_attr_error(error: &AXError) -> bool {
+    matches!(
+        error,
+        AXError::InvalidUIElement
+            | AXError::InvalidUIElementObserver
+            | AXError::APIDisabled
+            | AXError::IllegalArgument(_)
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fatal_attr_error(error: &AXError) -> bool {
+    matches!(error, AXError::InvalidUIElement)
+}
+
+fn skip_ax_subtree(role: &str) -> bool {
+    role.starts_with("AXMenu") || matches!(role, "AXStatusItem" | "AXSystemMenuBar")
+}
+
+fn stale_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<AXError>()
+        .is_some_and(|error| matches!(error, AXError::InvalidUIElement))
+}
+
+/// 属性值无法确认（既不是"无值"也不是"不支持"），例如 Safari 工具栏按钮对
+/// `AXIdentifier` 持续返回 `kAXErrorFailure`。调用方可按目标约束决定是否降级。
+#[derive(Debug)]
+pub struct UnreadableAttribute(pub String);
+
+impl std::fmt::Display for UnreadableAttribute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "属性 {} 不可读", self.0)
+    }
+}
+
+impl std::error::Error for UnreadableAttribute {}
+
+fn unreadable_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<UnreadableAttribute>().is_some()
+}
+
+fn unreadable_failure(name: &str) -> anyhow::Error {
+    anyhow::Error::new(UnreadableAttribute(name.to_owned()))
+        .context(format!("读取 AX 属性 {name} 失败"))
+}
+
+enum AttrRead<T> {
+    Value(Option<T>),
+    Unreadable,
+    Fatal(AXError),
+}
+
+fn read_attr<T>(mut read: impl FnMut() -> Result<Option<T>, AXError>) -> AttrRead<T> {
+    for attempt in 0..ATTR_READ_ATTEMPTS {
+        match read() {
+            Ok(value) => return AttrRead::Value(value),
+            Err(error) if ignorable_error(&error) => return AttrRead::Value(None),
+            Err(error) if fatal_attr_error(&error) => return AttrRead::Fatal(error),
+            Err(error) if transient_attr_error(&error) && attempt + 1 < ATTR_READ_ATTEMPTS => {
+                thread::sleep(ATTR_READ_RETRY_DELAY);
+            }
+            // 其余错误（如 kAXErrorFailure）只说明"读不出来"，属性本身可能存在。
+            Err(_) => return AttrRead::Unreadable,
+        }
+    }
+    AttrRead::Unreadable
+}
+
+fn read_string_attr(element: &AXElement, name: &str) -> AttrRead<String> {
+    read_attr(|| element.string_attribute(name))
+}
+
+pub fn try_string_attr(element: &AXElement, name: &str) -> Result<Option<String>> {
+    match read_string_attr(element, name) {
+        AttrRead::Value(value) => Ok(value),
+        AttrRead::Unreadable => Err(unreadable_failure(name)),
+        AttrRead::Fatal(error) => Err(error).with_context(|| format!("读取 AX 属性 {name} 失败")),
+    }
+}
+
+fn try_optional_string_attr(element: &AXElement, name: &str) -> Result<Option<String>> {
+    match read_string_attr(element, name) {
+        AttrRead::Value(value) => Ok(value.filter(|value| !value.is_empty())),
+        AttrRead::Unreadable => Err(unreadable_failure(name)),
+        AttrRead::Fatal(error) => Err(error).with_context(|| format!("读取 AX 属性 {name} 失败")),
+    }
+}
+
+pub fn string_attr(element: &AXElement, name: &str) -> Option<String> {
+    try_string_attr(element, name).ok().flatten()
+}
+
+/// 按目标约束读取属性：目标未用于过滤的属性不可读时降级为无值，避免单个
+/// 异常节点中断整棵树的定位；目标真正依赖的属性不可读则保持失败。
+struct AttrReader<'a> {
+    required: &'a dyn Fn(&str) -> bool,
+}
+
+impl AttrReader<'_> {
+    fn string(&self, element: &AXElement, name: &str) -> Result<Option<String>> {
+        match read_string_attr(element, name) {
+            AttrRead::Value(value) => Ok(value.filter(|value| !value.is_empty())),
+            AttrRead::Unreadable if (self.required)(name) => Err(unreadable_failure(name)),
+            AttrRead::Unreadable => Ok(None),
+            AttrRead::Fatal(error) => {
+                Err(error).with_context(|| format!("读取 AX 属性 {name} 失败"))
+            }
+        }
+    }
+
+    fn point(&self, element: &AXElement) -> Result<Option<[f64; 2]>> {
+        match read_attr(|| {
+            element
+                .point_attribute(POSITION)
+                .map(|value| value.map(|AXPoint { x, y }| [x, y]))
+        }) {
+            AttrRead::Value(value) => Ok(value),
+            AttrRead::Unreadable if (self.required)(POSITION) => Err(unreadable_failure(POSITION)),
+            AttrRead::Unreadable => Ok(None),
+            AttrRead::Fatal(error) => Err(error).context("读取 AXPosition 失败"),
+        }
+    }
+
+    fn size(&self, element: &AXElement) -> Result<Option<[f64; 2]>> {
+        match read_attr(|| {
+            element
+                .size_attribute(SIZE)
+                .map(|value| value.map(|AXSize { width, height }| [width, height]))
+        }) {
+            AttrRead::Value(value) => Ok(value),
+            AttrRead::Unreadable if (self.required)(SIZE) => Err(unreadable_failure(SIZE)),
+            AttrRead::Unreadable => Ok(None),
+            AttrRead::Fatal(error) => Err(error).context("读取 AXSize 失败"),
+        }
+    }
+}
+
+fn ancestry_until(element: &AXElement, deadline: Option<Instant>) -> Result<(Vec<PathPart>, bool)> {
+    let mut parts = Vec::new();
+    let mut ancestors = Vec::new();
+    let mut current = element;
+    let mut terminated = false;
+    for depth in 0..16 {
+        check_ax_progress(deadline)?;
+        let role = try_string_attr(current, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
+        let title = try_optional_string_attr(current, TITLE)?;
+        #[cfg(target_os = "windows")]
+        let is_root = role == "AXWindow";
+        #[cfg(not(target_os = "windows"))]
+        let is_root = role == "AXApplication";
+        parts.push(PathPart { role, title });
+        if is_root {
+            terminated = true;
+            break;
+        }
+        let parent = match current.element_attribute(PARENT) {
+            Ok(parent) => parent,
+            Err(error) if ignorable_error(&error) => break,
+            Err(error) => return Err(error).context("读取 AXParent 失败"),
+        };
+        let Some(parent) = parent else {
+            break;
+        };
+        parent.set_timeout(0.5).context("设置父元素 AX 超时失败")?;
+        ancestors.push(parent);
+        current = ancestors.last().expect("ancestor was just pushed");
+        if depth == 15 {
+            break;
+        }
+    }
+    parts.reverse();
+    Ok((parts, !terminated))
+}
+
+pub fn element_info(element: &AXElement) -> Result<ElementInfo> {
+    element_info_until(element, None)
+}
+
+pub(crate) fn element_info_until(
+    element: &AXElement,
+    deadline: Option<Instant>,
+) -> Result<ElementInfo> {
+    element_info_with(element, deadline, &|_| true)
+}
+
+/// 定位搜索专用：目标脚本没有引用的属性读不出来时按无值处理，
+/// 单个异常节点（如 Safari 工具栏按钮的 AXIdentifier）不再中断整次定位。
+fn element_info_for_target(
+    element: &AXElement,
+    deadline: Option<Instant>,
+    target: &Target,
+) -> Result<ElementInfo> {
+    element_info_with(element, deadline, &|name| attr_required(target, name))
+}
+
+fn element_info_with(
+    element: &AXElement,
+    deadline: Option<Instant>,
+    required: &dyn Fn(&str) -> bool,
+) -> Result<ElementInfo> {
+    let reader = AttrReader { required };
+    check_ax_progress(deadline)?;
+    let role = try_string_attr(element, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
+    check_ax_progress(deadline)?;
+    let (path, path_truncated) = ancestry_until(element, deadline)?;
+    let window_title = path
+        .iter()
+        .filter(|part| part.role == "AXWindow")
+        .find_map(|part| part.title.clone());
+    check_ax_progress(deadline)?;
+    let subrole = reader.string(element, SUBROLE)?;
+    check_ax_progress(deadline)?;
+    let role_description = reader.string(element, "AXRoleDescription")?;
+    check_ax_progress(deadline)?;
+    let title = reader.string(element, TITLE)?;
+    check_ax_progress(deadline)?;
+    let identifier = reader.string(element, IDENTIFIER)?;
+    check_ax_progress(deadline)?;
+    let description = reader.string(element, DESCRIPTION)?;
+    check_ax_progress(deadline)?;
+    let placeholder = reader.string(element, PLACEHOLDER)?;
+    check_ax_progress(deadline)?;
+    let dom_identifier = reader.string(element, DOM_IDENTIFIER)?;
+    check_ax_progress(deadline)?;
+    let help = reader.string(element, HELP)?;
+    check_ax_progress(deadline)?;
+    let point = reader.point(element)?;
+    check_ax_progress(deadline)?;
+    let size = reader.size(element)?;
+    check_ax_progress(deadline)?;
+    Ok(ElementInfo {
+        subrole,
+        role_description,
+        title,
+        identifier,
+        description,
+        placeholder,
+        dom_identifier,
+        help,
+        point,
+        size,
+        window_title,
+        path,
+        path_truncated,
+        role,
+    })
+}
+
+/// 目标是否把该属性当作硬过滤条件；是则必须真的读到值才能判断匹配。
+fn attr_required(target: &Target, name: &str) -> bool {
+    match name {
+        SUBROLE => target.subrole.is_some(),
+        TITLE => target.title.is_some(),
+        IDENTIFIER => target.identifier.is_some(),
+        DESCRIPTION => target.description.is_some(),
+        PLACEHOLDER => target.placeholder.is_some(),
+        DOM_IDENTIFIER => target.dom_identifier.is_some(),
+        HELP => target.help.is_some(),
+        POSITION | SIZE => false,
+        _ => true,
+    }
+}
+
+fn focused_element() -> Result<AXElement> {
+    let deadline = Some(Instant::now() + Duration::from_secs(1));
+    check_ax_progress(deadline)?;
+    let system = system_wide()?;
+    check_ax_progress(deadline)?;
+    let element = match system.element_attribute("AXFocusedUIElement") {
+        Ok(Some(element)) => element,
+        Ok(None) | Err(AXError::CannotComplete) | Err(AXError::NoValue) => {
+            let pid = crate::app::frontmost_pid().context("无法确定前台应用")?;
+            let application = from_pid(pid)?;
+            match application.element_attribute("AXFocusedUIElement") {
+                Ok(Some(element)) => element,
+                Ok(None) | Err(AXError::NoValue) => {
+                    bail!("无法确认前台应用的焦点元素，拒绝录制可能不安全的按键")
+                }
+                Err(error) => return Err(error).context("读取应用 AXFocusedUIElement 失败"),
+            }
+        }
+        Err(error) => return Err(error).context("读取 AXFocusedUIElement 失败"),
+    };
+    element
+        .set_timeout(0.2)
+        .context("设置焦点元素 AX 超时失败")?;
+    check_ax_progress(deadline)?;
+    Ok(element)
+}
+
+pub fn focused_element_info() -> Result<Option<(i32, ElementInfo, bool)>> {
+    let element = focused_element()?;
+    let pid = element.pid().context("读取焦点元素 PID 失败")?;
+    let info = element_info_until(&element, Some(Instant::now() + Duration::from_secs(1)))?;
+    let secure = has_secure_semantics(&[
+        info.role.as_str(),
+        info.subrole.as_deref().unwrap_or_default(),
+        info.role_description.as_deref().unwrap_or_default(),
+    ]);
+    Ok(Some((pid, info, secure)))
+}
+
+pub fn focused_element_status() -> Result<Option<(FocusIdentity, bool)>> {
+    let deadline = Some(Instant::now() + Duration::from_secs(1));
+    let element = focused_element()?;
+    check_ax_progress(deadline)?;
+    let role = try_string_attr(&element, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
+    if role == "AXUnknown" {
+        bail!("焦点元素角色未知，拒绝录制");
+    }
+    check_ax_progress(deadline)?;
+    let pid = element.pid().context("读取焦点元素 PID 失败")?;
+    check_ax_progress(deadline)?;
+    let subrole = try_string_attr(&element, SUBROLE)?.filter(|value| !value.is_empty());
+    check_ax_progress(deadline)?;
+    let role_description =
+        try_string_attr(&element, "AXRoleDescription")?.filter(|value| !value.is_empty());
+    let role_lower = role.to_ascii_lowercase();
+    let inspect_input_semantics = ["text", "field", "search", "secure"]
+        .iter()
+        .any(|keyword| role_lower.contains(keyword));
+    let (identifier, title, placeholder, dom_identifier, help, description) =
+        if inspect_input_semantics {
+            let identifier =
+                try_string_attr(&element, IDENTIFIER)?.filter(|value| !value.is_empty());
+            check_ax_progress(deadline)?;
+            let title = try_string_attr(&element, TITLE)?.filter(|value| !value.is_empty());
+            check_ax_progress(deadline)?;
+            let placeholder =
+                try_string_attr(&element, PLACEHOLDER)?.filter(|value| !value.is_empty());
+            check_ax_progress(deadline)?;
+            let dom_identifier =
+                try_string_attr(&element, DOM_IDENTIFIER)?.filter(|value| !value.is_empty());
+            check_ax_progress(deadline)?;
+            let help = try_string_attr(&element, HELP)?.filter(|value| !value.is_empty());
+            check_ax_progress(deadline)?;
+            let description =
+                try_string_attr(&element, DESCRIPTION)?.filter(|value| !value.is_empty());
+            (
+                identifier,
+                title,
+                placeholder,
+                dom_identifier,
+                help,
+                description,
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+    let known_non_input = matches!(
+        role.as_str(),
+        "AXButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXTabGroup"
+            | "AXToolbar"
+            | "AXScrollArea"
+            | "AXGroup"
+            | "AXWebArea"
+    );
+    let secure = if inspect_input_semantics {
+        has_secure_semantics(&[
+            role.as_str(),
+            subrole.as_deref().unwrap_or_default(),
+            role_description.as_deref().unwrap_or_default(),
+            identifier.as_deref().unwrap_or_default(),
+            title.as_deref().unwrap_or_default(),
+            placeholder.as_deref().unwrap_or_default(),
+            dom_identifier.as_deref().unwrap_or_default(),
+            help.as_deref().unwrap_or_default(),
+            description.as_deref().unwrap_or_default(),
+        ])
+    } else if known_non_input {
+        false
+    } else {
+        bail!("焦点角色不是可识别的输入控件，拒绝录制文本");
+    };
+    Ok(Some((
+        FocusIdentity {
+            pid,
+            role,
+            subrole,
+            role_description,
+            identifier,
+            title,
+            placeholder,
+            dom_identifier,
+            help,
+            description,
+        },
+        secure,
+    )))
+}
+
+fn check_ax_progress(deadline: Option<Instant>) -> Result<()> {
+    if crate::util::interrupted() {
+        bail!("用户中断");
+    }
+    if deadline.is_some_and(|value| Instant::now() >= value) {
+        bail!("AX 查询超过时间预算");
+    }
+    Ok(())
+}
+
+fn child_elements(
+    element: &AXElement,
+    role: &str,
+    deadline: Option<Instant>,
+) -> Result<Vec<AXElement>> {
+    check_ax_progress(deadline)?;
+    if role == "AXApplication" {
+        let windows = (|| -> Result<Option<Vec<AXElement>>> {
+            let count = match element.attribute_value_count(WINDOWS) {
+                Ok(count) => count,
+                Err(error) if ignorable_error(&error) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if count > MAX_WINDOWS {
+                bail!("AXWindows 数量 {count} 超过上限 {MAX_WINDOWS}");
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            let elements = element.element_array_attribute_range(WINDOWS, 0, count)?;
+            if elements.len() != count {
+                bail!("AXWindows 数量与读取结果不一致，无法安全确认目标");
+            }
+            Ok(Some(elements))
+        })();
+        match windows {
+            Ok(Some(elements)) => return set_elements_timeout(elements),
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<AXError>(),
+                    Some(AXError::CannotComplete)
+                ) => {}
+            Err(error) => return Err(error).context("读取 AXWindows 失败"),
+        }
+    }
+    let count = match element.attribute_value_count(CHILDREN) {
+        Ok(count) => count,
+        Err(error) if ignorable_error(&error) => 0,
+        Err(error) => return Err(error).context("读取 AXChildren 数量失败"),
+    };
+    if count > MAX_CHILDREN {
+        bail!("AXChildren 数量 {count} 超过上限 {MAX_CHILDREN}");
+    }
+    if count > 0 {
+        let elements = match element.element_array_attribute_range(CHILDREN, 0, count) {
+            Ok(elements) => elements,
+            Err(error) => return Err(error).context("读取 AXChildren 失败"),
+        };
+        if elements.len() != count {
+            bail!("AXChildren 数量与读取结果不一致，无法安全确认目标");
+        }
+        return set_elements_timeout(elements);
+    }
+    Ok(Vec::new())
+}
+
+fn set_elements_timeout(mut elements: Vec<AXElement>) -> Result<Vec<AXElement>> {
+    for element in &mut elements {
+        element.set_timeout(0.5).context("设置子元素 AX 超时失败")?;
+    }
+    Ok(elements)
+}
+
+fn stale_nodes_are_acceptable(target: &Target, has_match: bool) -> bool {
+    has_match && (target.identifier.is_some() || target.dom_identifier.is_some())
+}
+
+/// 录制窗口与现场窗口的对应关系，用于把绝对屏幕坐标转换成窗口内比例坐标，
+/// 使几何消歧信号不受窗口尺寸、分辨率缩放和窗口位置变化影响。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeoReference {
+    recorded: Option<WindowFrame>,
+    live: Option<WindowFrame>,
+}
+
+impl GeoReference {
+    /// 把录制坐标映射到当前窗口中的等效坐标；缺少参考系时原样返回。
+    pub fn map_point(&self, point: [f64; 2]) -> [f64; 2] {
+        let (Some(recorded), Some(live)) = (self.recorded, self.live) else {
+            return point;
+        };
+        if recorded.size[0] <= 0.0 || recorded.size[1] <= 0.0 {
+            return point;
+        }
+        let ratio = [
+            (point[0] - recorded.origin[0]) / recorded.size[0],
+            (point[1] - recorded.origin[1]) / recorded.size[1],
+        ];
+        [
+            live.origin[0] + ratio[0] * live.size[0],
+            live.origin[1] + ratio[1] * live.size[1],
+        ]
+    }
+
+    fn effective_point(&self, target: &Target) -> Option<[f64; 2]> {
+        target.point.map(|point| self.map_point(point))
+    }
+
+    fn proximity_radius(&self) -> f64 {
+        let size = self
+            .live
+            .or(self.recorded)
+            .filter(|frame| frame.size[0] > 0.0 && frame.size[1] > 0.0)
+            .map(|frame| frame.size);
+        let Some([width, height]) = size else {
+            return FALLBACK_PROXIMITY_RADIUS;
+        };
+        (PROXIMITY_RADIUS_RATIO * width.hypot(height))
+            .clamp(MIN_PROXIMITY_RADIUS, MAX_PROXIMITY_RADIUS)
+    }
+}
+
+fn is_anonymous_wrapper(part: &PathPart) -> bool {
+    part.title.is_none()
+        && matches!(
+            part.role.as_str(),
+            "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXUnknown"
+        )
+}
+
+fn path_parts_compatible(expected: &PathPart, actual: &PathPart) -> bool {
+    expected.role == actual.role
+        && expected
+            .title
+            .as_ref()
+            .is_none_or(|title| actual.title.as_ref() == Some(title))
+}
+
+/// 自元素向上对齐祖先链，容忍浏览器重排增删的匿名包裹层。
+/// 返回跳过的包裹层数；`None` 表示存在角色或标题语义冲突，必须淘汰该候选。
+fn align_path(expected: &[PathPart], actual: &[PathPart]) -> Option<usize> {
+    let mut expected_index = expected.len();
+    let mut actual_index = actual.len();
+    let mut skipped = 0;
+    while expected_index > 0 && actual_index > 0 {
+        let left = &expected[expected_index - 1];
+        let right = &actual[actual_index - 1];
+        if path_parts_compatible(left, right) {
+            expected_index -= 1;
+            actual_index -= 1;
+        } else if skipped < MAX_WRAPPER_DELTA && is_anonymous_wrapper(right) {
+            skipped += 1;
+            actual_index -= 1;
+        } else if skipped < MAX_WRAPPER_DELTA && is_anonymous_wrapper(left) {
+            skipped += 1;
+            expected_index -= 1;
+        } else {
+            return None;
+        }
+    }
+    for remaining in [&expected[..expected_index], &actual[..actual_index]] {
+        for part in remaining {
+            if skipped >= MAX_WRAPPER_DELTA || !is_anonymous_wrapper(part) {
+                return None;
+            }
+            skipped += 1;
+        }
+    }
+    Some(skipped)
+}
+
+fn never_required(_name: &str) -> bool {
+    false
+}
+
+fn frame_of(element: &AXElement) -> Option<WindowFrame> {
+    let reader = AttrReader {
+        required: &never_required,
+    };
+    let origin = reader.point(element).ok().flatten()?;
+    let size = reader.size(element).ok().flatten()?;
+    let usable = origin
+        .iter()
+        .chain(size.iter())
+        .all(|value| value.is_finite())
+        && size[0] > 0.0
+        && size[1] > 0.0;
+    usable.then_some(WindowFrame { origin, size })
+}
+
+/// 录制阶段使用：向上找到目标所属的顶层窗口并记录其几何范围。
+pub fn window_frame_until(element: &AXElement, deadline: Option<Instant>) -> Result<WindowFrame> {
+    let mut ancestors = Vec::new();
+    let mut current = element;
+    for _ in 0..16 {
+        check_ax_progress(deadline)?;
+        let role = try_string_attr(current, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
+        if role == "AXWindow" {
+            if let Some(frame) = frame_of(current) {
+                return Ok(frame);
+            }
+            break;
+        }
+        let parent = match current.element_attribute(PARENT) {
+            Ok(parent) => parent,
+            Err(error) if ignorable_error(&error) => break,
+            Err(error) => return Err(error).context("读取窗口祖先 AXParent 失败"),
+        };
+        let Some(parent) = parent else { break };
+        parent
+            .set_timeout(0.5)
+            .context("设置窗口祖先 AX 超时失败")?;
+        ancestors.push(parent);
+        current = ancestors.last().expect("ancestor was just pushed");
+    }
+    bail!("未能确定点击目标所属窗口的几何范围");
+}
+
+/// 回放阶段使用：读一次目标窗口的几何范围。优先按录制窗口标题匹配；
+/// 浏览器标题会随导航变化，因此标题全部落空时只在"唯一一个窗口"时退回，不猜多选。
+fn application_window_frame(
+    application: &AXElement,
+    window_title: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<Option<WindowFrame>> {
+    let windows = child_elements(application, "AXApplication", deadline)?;
+    let mut titled = Vec::new();
+    let mut all = Vec::new();
+    for window in &windows {
+        let Some(frame) = frame_of(window) else {
+            continue;
+        };
+        all.push(frame);
+        let title = try_string_attr(window, TITLE)?;
+        if window_title.is_some_and(|expected| title.as_deref() != Some(expected)) {
+            continue;
+        }
+        titled.push(frame);
+    }
+    if titled.len() == 1 {
+        return Ok(titled.into_iter().next());
+    }
+    if all.len() == 1 {
+        return Ok(all.into_iter().next());
+    }
+    Ok(None)
+}
+
+pub fn geo_reference(
+    application: &AXElement,
+    target: &Target,
+    deadline: Option<Instant>,
+) -> GeoReference {
+    if target.point.is_none() {
+        return GeoReference::default();
+    }
+    let live = application_window_frame(application, target.window_title.as_deref(), deadline)
+        .unwrap_or(None);
+    GeoReference {
+        recorded: target.window_frame,
+        live,
+    }
+}
+
+fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
+    if info.path_truncated {
+        return f64::NEG_INFINITY;
+    }
+    if target.role != "AXUnknown" && target.role != info.role {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(expected) = &target.identifier {
+        if info.identifier.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.title {
+        if info.title.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.subrole {
+        if info.subrole.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.description {
+        if info.description.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.placeholder {
+        if info.placeholder.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.dom_identifier {
+        if info.dom_identifier.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.help {
+        if info.help.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    if let Some(expected) = &target.window_title {
+        if info.window_title.as_ref() != Some(expected) {
+            return f64::NEG_INFINITY;
+        }
+    }
+    let wrappers = if target.path.is_empty() {
+        0
+    } else {
+        match align_path(&target.path, &info.path) {
+            Some(skipped) => skipped,
+            None => return f64::NEG_INFINITY,
+        }
+    };
+
+    let mut score = 1.0;
+    if target.identifier.is_some() {
+        score += 5.0;
+    }
+    if target.title.is_some() {
+        score += 3.0;
+    }
+    if target.window_title.is_some() {
+        score += 2.0;
+    }
+    if target.subrole.is_some() {
+        score += 1.0;
+    }
+    if target.description.is_some() {
+        score += 1.0;
+    }
+    if target.placeholder.is_some() {
+        score += 2.0;
+    }
+    if target.dom_identifier.is_some() {
+        score += 5.0;
+    }
+    if target.help.is_some() {
+        score += 1.0;
+    }
+    score += target.path.len() as f64 * 0.5;
+
+    if let (Some([x, y]), Some([left, top]), Some([width, height])) =
+        (geo.effective_point(target), info.point, info.size)
+    {
+        if width > 0.0 && height > 0.0 {
+            let center_x = left + width / 2.0;
+            let center_y = top + height / 2.0;
+            let distance = (center_x - x).hypot(center_y - y);
+            let proximity = (1.0 - distance / geo.proximity_radius()).max(0.0);
+            let contains = x >= left && x <= left + width && y >= top && y <= top + height;
+            score += if contains { 4.0 + proximity } else { proximity };
+        }
+    }
+    score - WRAPPER_PENALTY * wrappers as f64
+}
+
+pub fn target_matches(target: &Target, info: &ElementInfo, geo: &GeoReference) -> bool {
+    let score = score(target, info, geo);
+    score.is_finite() && score >= 1.0
+}
+
+pub fn identifier_fallback_target(target: &Target) -> Option<Target> {
+    if target.identifier.is_none() && target.dom_identifier.is_none() {
+        return None;
+    }
+    let mut fallback = target.clone();
+    fallback.title = None;
+    for part in &mut fallback.path {
+        part.title = None;
+    }
+    Some(fallback)
+}
+
+struct Candidate {
+    element: AXElement,
+    score: f64,
+    center: Option<[f64; 2]>,
+}
+
+pub fn find_best(
+    application: &AXElement,
+    target: &Target,
+    max_nodes: usize,
+) -> Result<Option<Match>> {
+    find_best_with_stop(application, target, max_nodes, None)
+}
+
+pub fn find_best_with_stop(
+    application: &AXElement,
+    target: &Target,
+    max_nodes: usize,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Match>> {
+    find_best_until(
+        application,
+        target,
+        max_nodes,
+        Instant::now() + SEARCH_TIMEOUT,
+        stop,
+    )
+}
+
+pub fn find_best_until(
+    application: &AXElement,
+    target: &Target,
+    max_nodes: usize,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Match>> {
+    find_best_with_policy(application, target, max_nodes, deadline, stop, false)
+}
+
+pub fn find_best_for_assert_until(
+    application: &AXElement,
+    target: &Target,
+    max_nodes: usize,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Match>> {
+    find_best_with_policy(application, target, max_nodes, deadline, stop, true)
+}
+
+fn find_best_with_policy(
+    application: &AXElement,
+    target: &Target,
+    max_nodes: usize,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+    reject_pruned: bool,
+) -> Result<Option<Match>> {
+    let deadline = deadline.min(Instant::now() + SEARCH_TIMEOUT);
+    let root_pid = application.pid().context("读取应用根节点 PID 失败")?;
+    #[cfg(target_os = "macos")]
+    let root =
+        AXElement::from_pid(root_pid).ok_or_else(|| anyhow::anyhow!("无法创建应用根节点"))?;
+    #[cfg(not(target_os = "macos"))]
+    let root = AXElement::from_pid(root_pid)?;
+    root.set_timeout(0.5)
+        .context("设置应用根节点 AX 超时失败")?;
+    let mut queue: VecDeque<(AXElement, usize)> = VecDeque::new();
+    let mut queued = 1_usize;
+    queue.push_back((root, 0));
+    let geo = geo_reference(application, target, Some(deadline));
+
+    let mut visited = 0;
+    let mut truncated = false;
+    let mut inconclusive = false;
+    let mut stale_nodes = false;
+    let mut unreadable_nodes = false;
+    let mut best: Option<Candidate> = None;
+    let mut second: Option<Candidate> = None;
+    while let Some((element, depth)) = queue.pop_front() {
+        if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+            bail!("用户中断");
+        }
+        if Instant::now() >= deadline {
+            bail!("AX 树搜索超过时间预算");
+        }
+        if visited >= max_nodes {
+            bail!("AX 树搜索节点超过上限 {max_nodes}");
+        }
+        visited += 1;
+
+        let role = match read_string_attr(&element, ROLE) {
+            AttrRead::Value(role) => role.unwrap_or_else(|| "AXUnknown".to_owned()),
+            AttrRead::Unreadable => {
+                unreadable_nodes = true;
+                continue;
+            }
+            AttrRead::Fatal(AXError::InvalidUIElement) => {
+                stale_nodes = true;
+                continue;
+            }
+            AttrRead::Fatal(error) => {
+                return Err(error).with_context(|| format!("读取 AX 属性 {ROLE} 失败"));
+            }
+        };
+        if skip_ax_subtree(&role) {
+            if reject_pruned && target.path.is_empty() {
+                inconclusive = true;
+            }
+            continue;
+        }
+        let mut candidate = None;
+        if target.role == "AXUnknown" || target.role == role {
+            let info = match element_info_for_target(&element, Some(deadline), target) {
+                Ok(info) => info,
+                Err(error) if stale_error(&error) => {
+                    stale_nodes = true;
+                    continue;
+                }
+                Err(error) if unreadable_error(&error) => {
+                    unreadable_nodes = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if info.path_truncated {
+                inconclusive = true;
+            }
+            let candidate_score = score(target, &info, &geo);
+            if candidate_score >= 1.0 {
+                let center = info
+                    .point
+                    .zip(info.size)
+                    .and_then(|([x, y], [width, height])| {
+                        if width > 0.0 && height > 0.0 {
+                            Some([x + width / 2.0, y + height / 2.0])
+                        } else {
+                            None
+                        }
+                    });
+                candidate = Some((candidate_score, center));
+            }
+        }
+
+        let children = if depth < MAX_DEPTH {
+            match child_elements(&element, &role, Some(deadline)) {
+                Ok(children) => children,
+                Err(error) if stale_error(&error) => {
+                    stale_nodes = true;
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            truncated = true;
+            Vec::new()
+        };
+        if let Some((candidate_score, center)) = candidate {
+            insert_candidate(
+                &mut best,
+                &mut second,
+                Candidate {
+                    element,
+                    score: candidate_score,
+                    center,
+                },
+            );
+        }
+        for child in children {
+            if queued >= max_nodes {
+                bail!("AX 树搜索队列超过上限 {max_nodes}");
+            }
+            queued += 1;
+            queue.push_back((child, depth + 1));
+        }
+    }
+
+    if inconclusive {
+        bail!("AX 树存在祖先路径不完整的候选，无法安全判断目标是否存在");
+    }
+    if truncated {
+        bail!("AX 树深度超过 {MAX_DEPTH} 层，无法安全确认唯一目标");
+    }
+    if stale_nodes && !stale_nodes_are_acceptable(target, best.is_some()) {
+        bail!("AX 树存在已失效节点，无法安全判断目标是否唯一");
+    }
+    if unreadable_nodes {
+        if !stale_nodes_are_acceptable(target, best.is_some()) {
+            bail!("AX 树存在关键属性不可读的节点，无法安全判断目标是否唯一");
+        }
+        eprintln!("提示：AX 树存在属性不可读节点，已按 identifier/domIdentifier 锚点确认唯一匹配");
+    }
+    let Some(best) = best else {
+        return Ok(None);
+    };
+    if let Some(second) = second {
+        if best.score - second.score < 0.25 {
+            bail!(
+                "AX 定位歧义：最高分 {:.2} 与异位次高分 {:.2} 接近，请补充 identifier、windowTitle 或 path",
+                best.score,
+                second.score
+            );
+        }
+    }
+    Ok(Some(Match {
+        element: best.element,
+        score: best.score,
+        center: best.center,
+    }))
+}
+
+fn same_position(left: Option<[f64; 2]>, right: Option<[f64; 2]>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => (left[0] - right[0]).hypot(left[1] - right[1]) < 1.0,
+        _ => false,
+    }
+}
+
+fn insert_candidate(
+    best: &mut Option<Candidate>,
+    second: &mut Option<Candidate>,
+    candidate: Candidate,
+) {
+    let Some(current_best) = best.as_ref() else {
+        *best = Some(candidate);
+        return;
+    };
+    if same_position(current_best.center, candidate.center) {
+        if candidate.score > current_best.score {
+            *best = Some(candidate);
+        }
+        return;
+    }
+    if let Some(current_second) = second.as_ref() {
+        if same_position(current_second.center, candidate.center) {
+            if candidate.score > current_second.score {
+                *second = Some(candidate);
+            }
+            return;
+        }
+    }
+    if candidate.score > current_best.score {
+        *second = best.take();
+        *best = Some(candidate);
+    } else if second
+        .as_ref()
+        .map(|current| candidate.score > current.score)
+        .unwrap_or(true)
+    {
+        *second = Some(candidate);
+    }
+}
+
+pub fn action_names(element: &AXElement) -> Result<Vec<String>> {
+    match element.action_names() {
+        Ok(names) => Ok(names),
+        Err(error) if ignorable_error(&error) => Ok(Vec::new()),
+        Err(error) => Err(error).context("读取 AXActionNames 失败"),
+    }
+}
+
+pub fn attribute_names(element: &AXElement) -> Result<Vec<String>> {
+    match element.attribute_names() {
+        Ok(names) => Ok(names),
+        Err(error) if ignorable_error(&error) => Ok(Vec::new()),
+        Err(error) => Err(error).context("读取 AXAttributeNames 失败"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 无窗口参考系，等价于历史脚本的绝对像素评分行为。
+    fn neutral_geo() -> GeoReference {
+        GeoReference::default()
+    }
+
+    /// 各平台上"既不是无值也不是不支持"的通用读取错误。
+    #[cfg(target_os = "macos")]
+    fn opaque_attr_error() -> AXError {
+        AXError::Failure
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn opaque_attr_error() -> AXError {
+        AXError::Failed("attribute unreadable".to_owned())
+    }
+
+    #[test]
+    fn invalid_ui_elements_are_treated_as_stale() {
+        assert!(stale_error(&anyhow::Error::new(AXError::InvalidUIElement)));
+        assert!(!stale_error(&anyhow::Error::new(AXError::NoValue)));
+    }
+
+    #[test]
+    fn unreadable_attribute_is_neither_stale_nor_fatal() {
+        let unreadable = unreadable_failure(IDENTIFIER);
+        assert!(unreadable_error(&unreadable));
+        assert!(!stale_error(&unreadable));
+        assert!(format!("{unreadable:#}").contains(IDENTIFIER));
+        assert!(format!("{unreadable}").contains(IDENTIFIER));
+
+        let failure = opaque_attr_error();
+        assert!(!unreadable_error(&anyhow::Error::new(failure.clone())));
+        assert!(!stale_error(&anyhow::Error::new(failure)));
+    }
+
+    #[test]
+    fn attribute_reads_retry_transient_and_classify_the_rest() {
+        let mut attempts = 0usize;
+        let outcome: AttrRead<String> = read_attr(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(AXError::CannotComplete)
+            } else {
+                Ok(Some("AXButton".to_owned()))
+            }
+        });
+        assert!(matches!(&outcome, AttrRead::Value(Some(role)) if role == "AXButton"));
+        assert_eq!(attempts, ATTR_READ_ATTEMPTS);
+
+        assert!(matches!(
+            read_attr::<String>(|| Err(AXError::NoValue)),
+            AttrRead::Value(None)
+        ));
+        assert!(matches!(
+            read_attr::<String>(|| Err(AXError::AttributeUnsupported(IDENTIFIER.to_owned()))),
+            AttrRead::Value(None)
+        ));
+        assert!(matches!(
+            read_attr::<String>(|| Err(AXError::InvalidUIElement)),
+            AttrRead::Fatal(AXError::InvalidUIElement)
+        ));
+        // Safari 工具栏按钮对 AXIdentifier 持续返回 kAXErrorFailure：
+        // 既不能当成"无值"，也不能让整棵树定位失败
+        assert!(matches!(
+            read_attr::<String>(|| Err(opaque_attr_error())),
+            AttrRead::Unreadable
+        ));
+    }
+
+    #[test]
+    fn only_target_filter_attributes_are_required() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            title: Some("登 录".to_owned()),
+            dom_identifier: Some("loginNew_btn_login".to_owned()),
+            ..Target::default()
+        };
+        assert!(attr_required(&target, ROLE));
+        assert!(attr_required(&target, TITLE));
+        assert!(attr_required(&target, DOM_IDENTIFIER));
+        assert!(!attr_required(&target, IDENTIFIER));
+        assert!(!attr_required(&target, SUBROLE));
+        assert!(!attr_required(&target, PLACEHOLDER));
+        assert!(!attr_required(&target, POSITION));
+        assert!(!attr_required(&target, SIZE));
+    }
+
+    #[test]
+    fn menu_and_status_bar_subtrees_are_not_traversed() {
+        for role in ["AXMenuBar", "AXMenuItem", "AXMenuExtra", "AXStatusItem"] {
+            assert!(skip_ax_subtree(role), "{role}");
+        }
+        for role in ["AXWindow", "AXButton", "AXGroup", "AXStaticText"] {
+            assert!(!skip_ax_subtree(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn identifier_fallback_drops_only_dynamic_titles() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            title: Some("全部清除".to_owned()),
+            identifier: Some("_NS:407".to_owned()),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: Some("计算器".to_owned()),
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXButton".to_owned(),
+                    title: Some("全部清除".to_owned()),
+                },
+            ],
+            ..Target::default()
+        };
+        let fallback = identifier_fallback_target(&target).unwrap();
+        assert!(fallback.title.is_none());
+        assert!(fallback.path[0].title.is_none());
+        assert_eq!(fallback.identifier.as_deref(), Some("_NS:407"));
+        assert_eq!(fallback.path[3].role, "AXButton");
+        let info = ElementInfo {
+            role: "AXButton".to_owned(),
+            identifier: Some("_NS:407".to_owned()),
+            description: Some("清除".to_owned()),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: Some("计算器".to_owned()),
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXButton".to_owned(),
+                    title: Some("清除".to_owned()),
+                },
+            ],
+            ..empty_info()
+        };
+        assert!(score(&fallback, &info, &neutral_geo()) >= 1.0);
+        assert!(identifier_fallback_target(&Target::default()).is_none());
+        let dom_target = Target {
+            dom_identifier: Some("username".to_owned()),
+            title: Some("动态标题".to_owned()),
+            ..Target::default()
+        };
+        let dom_fallback = identifier_fallback_target(&dom_target).unwrap();
+        assert!(dom_fallback.title.is_none());
+        assert_eq!(dom_fallback.dom_identifier.as_deref(), Some("username"));
+    }
+
+    #[test]
+    fn matching_title_and_identifier_beats_role_only() {
+        let target = Target {
+            app: None,
+            role: "AXButton".to_owned(),
+            subrole: None,
+            role_description: None,
+            title: Some("Go".to_owned()),
+            identifier: Some("go-button".to_owned()),
+            description: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            window_title: None,
+            path: Vec::new(),
+            point: None,
+            window_frame: None,
+        };
+        let info = ElementInfo {
+            role: "AXButton".to_owned(),
+            subrole: None,
+            role_description: None,
+            title: Some("Go".to_owned()),
+            identifier: Some("go-button".to_owned()),
+            description: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            point: None,
+            size: None,
+            window_title: None,
+            path: Vec::new(),
+            path_truncated: false,
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), 9.0);
+    }
+
+    #[test]
+    fn different_role_is_rejected() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            ..Target::default()
+        };
+        let info = ElementInfo {
+            role: "AXTextField".to_owned(),
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn identifier_window_and_title_are_hard_filters() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            identifier: Some("expected".to_owned()),
+            title: Some("Go".to_owned()),
+            window_title: Some("Main".to_owned()),
+            ..Target::default()
+        };
+        let mut info = ElementInfo {
+            role: "AXButton".to_owned(),
+            identifier: Some("other".to_owned()),
+            title: Some("Go".to_owned()),
+            window_title: Some("Main".to_owned()),
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+        info.identifier = Some("expected".to_owned());
+        info.title = Some("Other".to_owned());
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+        info.title = Some("Go".to_owned());
+        info.window_title = Some("Other".to_owned());
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn stale_nodes_only_allow_a_stable_identified_match() {
+        let identified = Target {
+            identifier: Some("address".to_owned()),
+            ..Target::default()
+        };
+        let dom_identified = Target {
+            dom_identifier: Some("username".to_owned()),
+            ..Target::default()
+        };
+        let role_only = Target {
+            role: "AXTextField".to_owned(),
+            ..Target::default()
+        };
+        assert!(stale_nodes_are_acceptable(&identified, true));
+        assert!(stale_nodes_are_acceptable(&dom_identified, true));
+        assert!(!stale_nodes_are_acceptable(&identified, false));
+        assert!(!stale_nodes_are_acceptable(&role_only, true));
+    }
+
+    #[test]
+    fn point_containment_disambiguates_identical_web_fields() {
+        let target = Target {
+            role: "AXTextField".to_owned(),
+            point: Some([100.0, 100.0]),
+            ..Target::default()
+        };
+        let first = ElementInfo {
+            role: "AXTextField".to_owned(),
+            point: Some([90.0, 90.0]),
+            size: Some([20.0, 20.0]),
+            ..empty_info()
+        };
+        let second = ElementInfo {
+            role: "AXTextField".to_owned(),
+            point: Some([90.0, 130.0]),
+            size: Some([20.0, 20.0]),
+            ..empty_info()
+        };
+        let first_score = score(&target, &first, &neutral_geo());
+        let second_score = score(&target, &second, &neutral_geo());
+        assert!(first_score > second_score + 0.25);
+    }
+
+    #[test]
+    fn web_attributes_are_hard_filters() {
+        let target = Target {
+            role: "AXTextField".to_owned(),
+            placeholder: Some("账号".to_owned()),
+            dom_identifier: Some("username".to_owned()),
+            help: Some("用户名".to_owned()),
+            ..Target::default()
+        };
+        let mut info = ElementInfo {
+            role: "AXTextField".to_owned(),
+            placeholder: Some("账号".to_owned()),
+            dom_identifier: Some("username".to_owned()),
+            help: Some("用户名".to_owned()),
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), 9.0);
+        info.placeholder = Some("密码".to_owned());
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+        info.placeholder = Some("账号".to_owned());
+        info.dom_identifier = Some("password".to_owned());
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+        info.dom_identifier = Some("username".to_owned());
+        info.help = Some("密码".to_owned());
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn role_only_candidate_has_base_score() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            ..Target::default()
+        };
+        let info = ElementInfo {
+            role: "AXButton".to_owned(),
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), 1.0);
+    }
+
+    #[test]
+    fn role_description_is_a_security_hint_not_a_locator_filter() {
+        let target = Target {
+            role: "AXTextField".to_owned(),
+            identifier: Some("login".to_owned()),
+            role_description: Some("secure text field".to_owned()),
+            title: Some("Password".to_owned()),
+            ..Target::default()
+        };
+        let mut info = ElementInfo {
+            role: "AXTextField".to_owned(),
+            identifier: Some("login".to_owned()),
+            role_description: Some("text field".to_owned()),
+            title: Some("Password".to_owned()),
+            ..empty_info()
+        };
+        assert!(score(&target, &info, &neutral_geo()) >= 1.0);
+        let fallback = identifier_fallback_target(&target).unwrap();
+        assert_eq!(fallback.role_description, target.role_description);
+        assert!(score(&fallback, &info, &neutral_geo()) >= 1.0);
+        info.role_description = Some("secure text field".to_owned());
+        assert!(score(&target, &info, &neutral_geo()) >= 1.0);
+    }
+
+    #[test]
+    fn truncated_paths_are_rejected() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            ..Target::default()
+        };
+        let info = ElementInfo {
+            role: "AXButton".to_owned(),
+            path_truncated: true,
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+    }
+
+    /// 复现"窗口放大后 8.00 与 8.00 平局"：录制坐标按窗口比例映射回现场后，
+    /// 包含加分恢复，异位候选被拉开。
+    #[test]
+    fn window_reference_restores_disambiguation_after_scaling() {
+        let recorded = WindowFrame {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        };
+        let live = WindowFrame {
+            origin: [0.0, 0.0],
+            size: [1600.0, 1200.0],
+        };
+        let target = Target {
+            role: "AXTextField".to_owned(),
+            point: Some([400.0, 300.0]),
+            window_frame: Some(recorded),
+            ..Target::default()
+        };
+        let correct = ElementInfo {
+            role: "AXTextField".to_owned(),
+            point: Some([780.0, 580.0]),
+            size: Some([40.0, 40.0]),
+            ..empty_info()
+        };
+        let displaced = ElementInfo {
+            role: "AXTextField".to_owned(),
+            point: Some([780.0, 900.0]),
+            size: Some([40.0, 40.0]),
+            ..empty_info()
+        };
+        assert_eq!(
+            score(&target, &correct, &neutral_geo()),
+            score(&target, &displaced, &neutral_geo()),
+            "缺少参考系映射时两个同构候选应当打成平手，即线上报的歧义"
+        );
+
+        let geo = GeoReference {
+            recorded: Some(recorded),
+            live: Some(live),
+        };
+        assert_eq!(geo.map_point([400.0, 300.0]), [800.0, 600.0]);
+        assert!(score(&target, &correct, &geo) > score(&target, &displaced, &geo) + 0.25);
+    }
+
+    /// 复现"重排多出一层 AXGroup 后 AXGroup 未找到"：匿名包裹层按扣分容忍。
+    #[test]
+    fn inserted_wrapper_group_still_matches() {
+        let target = Target {
+            role: "AXGroup".to_owned(),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..Target::default()
+        };
+        let reflowed = ElementInfo {
+            role: "AXGroup".to_owned(),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXScrollArea".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..empty_info()
+        };
+        let exact = ElementInfo {
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..reflowed.clone()
+        };
+        assert!(score(&target, &reflowed, &neutral_geo()) >= 1.0);
+        assert!(
+            score(&target, &exact, &neutral_geo()) > score(&target, &reflowed, &neutral_geo()),
+            "层数完全一致的候选必须优先于靠包裹层凑出来的候选"
+        );
+    }
+
+    /// 参考系缺失任一侧时必须退回历史绝对像素行为，保证旧脚本回放不变。
+    #[test]
+    fn geo_reference_without_both_frames_is_identity() {
+        let recorded = WindowFrame {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        };
+        let partial = GeoReference {
+            recorded: Some(recorded),
+            live: None,
+        };
+        assert_eq!(partial.map_point([400.0, 300.0]), [400.0, 300.0]);
+        assert_eq!(partial.proximity_radius(), 120.0);
+        assert_eq!(GeoReference::default().proximity_radius(), 300.0);
+    }
+
+    /// 窗口尺寸不变、仅移动位置时，映射结果应跟随窗口平移。
+    #[test]
+    fn geo_reference_follows_window_move() {
+        let geo = GeoReference {
+            recorded: Some(WindowFrame {
+                origin: [0.0, 0.0],
+                size: [800.0, 600.0],
+            }),
+            live: Some(WindowFrame {
+                origin: [1_920.0, 300.0],
+                size: [800.0, 600.0],
+            }),
+        };
+        assert_eq!(geo.map_point([400.0, 300.0]), [2_320.0, 600.0]);
+    }
+
+    #[test]
+    fn path_alignment_still_rejects_semantic_conflicts() {
+        let target = Target {
+            role: "AXGroup".to_owned(),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..Target::default()
+        };
+        let info = ElementInfo {
+            role: "AXGroup".to_owned(),
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("other".to_owned()),
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..empty_info()
+        };
+        assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+
+        let info = ElementInfo {
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXButton".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..info
+        };
+        assert_eq!(
+            score(&target, &info, &neutral_geo()),
+            f64::NEG_INFINITY,
+            "非匿名祖先角色不同必须淘汰"
+        );
+
+        let info = ElementInfo {
+            path: vec![
+                PathPart {
+                    role: "AXApplication".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXWindow".to_owned(),
+                    title: Some("cy7".to_owned()),
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+                PathPart {
+                    role: "AXGroup".to_owned(),
+                    title: None,
+                },
+            ],
+            ..empty_info()
+        };
+        assert_eq!(
+            score(&target, &info, &neutral_geo()),
+            f64::NEG_INFINITY,
+            "超过容忍层数的包裹差异仍然视为不同目标"
+        );
+    }
+
+    fn empty_info() -> ElementInfo {
+        ElementInfo {
+            role: String::new(),
+            subrole: None,
+            role_description: None,
+            title: None,
+            identifier: None,
+            description: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            point: None,
+            size: None,
+            window_title: None,
+            path: Vec::new(),
+            path_truncated: false,
+        }
+    }
+}

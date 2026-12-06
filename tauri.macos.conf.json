@@ -1,0 +1,10 @@
+{
+  "tauri": {
+    "bundle": {
+      "macOS": {
+        "minimumSystemVersion": "10.15"
+      },
+      "targets": ["app", "dmg"]
+    }
+  }
+}

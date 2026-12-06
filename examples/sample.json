@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "name": "Calculator 1+1 示例",
+  "platform": "macos",
+  "recordedAt": 0,
+  "steps": [
+    {
+      "delayMs": 0,
+      "action": {
+        "type": "launch",
+        "app": {
+          "name": "Calculator",
+          "bundleId": "com.apple.calculator"
+        },
+        "waitMs": 5000
+      }
+    },
+    {
+      "delayMs": 300,
+      "action": {
+        "type": "click",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXButton",
+          "identifier": "_NS:407"
+        },
+        "clickCount": 1,
+        "button": "left"
+      }
+    },
+    {
+      "delayMs": 150,
+      "action": {
+        "type": "click",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXButton",
+          "title": "1"
+        },
+        "clickCount": 1,
+        "button": "left"
+      }
+    },
+    {
+      "delayMs": 150,
+      "action": {
+        "type": "click",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXButton",
+          "title": "+"
+        },
+        "clickCount": 1,
+        "button": "left"
+      }
+    },
+    {
+      "delayMs": 150,
+      "action": {
+        "type": "click",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXButton",
+          "title": "1"
+        },
+        "clickCount": 1,
+        "button": "left"
+      }
+    },
+    {
+      "delayMs": 150,
+      "action": {
+        "type": "click",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXButton",
+          "title": "="
+        },
+        "clickCount": 1,
+        "button": "left"
+      }
+    },
+    {
+      "delayMs": 300,
+      "action": {
+        "type": "assert",
+        "target": {
+          "app": {
+            "name": "Calculator",
+            "bundleId": "com.apple.calculator"
+          },
+          "role": "AXTextField",
+          "identifier": "show"
+        },
+        "exists": true,
+        "attribute": "AXValue",
+        "equals": "2"
+      }
+    }
+  ]
+}

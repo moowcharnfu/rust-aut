@@ -1,0 +1,515 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+
+use super::*;
+
+type WorkerHandle = (
+    SyncSender<RawEvent>,
+    JoinHandle<Result<Script>>,
+    Arc<AtomicUsize>,
+);
+
+fn spawn_worker(output_name: Option<String>, stop: Arc<AtomicBool>) -> Result<WorkerHandle> {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = sync_channel::<RawEvent>(EVENT_QUEUE_CAPACITY);
+    let worker_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Script> {
+                let focus_tracker = match FocusTracker::start(Arc::clone(&worker_stop)) {
+                    Ok(tracker) => Arc::new(tracker),
+                    Err(error) => {
+                        worker_stop.store(true, Ordering::SeqCst);
+                        return Err(error);
+                    }
+                };
+                let mut builder = ScriptBuilder {
+                    focus_tracker: Some(Arc::clone(&focus_tracker)),
+                    own_pid: std::process::id() as i32,
+                    ..ScriptBuilder::default()
+                };
+                while let Ok(event) = receiver.recv() {
+                    if let Err(error) = builder.accept(event) {
+                        worker_stop.store(true, Ordering::SeqCst);
+                        return Err(error);
+                    }
+                }
+                let script = builder.finish(output_name)?;
+                focus_tracker.stop();
+                if focus_tracker.failed.load(Ordering::SeqCst) {
+                    bail!("焦点追踪线程异常退出，拒绝保存可能不完整的脚本");
+                }
+                Ok(script)
+            }));
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                worker_stop.store(true, Ordering::SeqCst);
+                Err(anyhow!("录制工作线程 panic"))
+            }
+        }
+    });
+    Ok((sender, worker, dropped))
+}
+
+fn send_event(
+    sender: &SyncSender<RawEvent>,
+    dropped: &AtomicUsize,
+    stop: &Arc<AtomicBool>,
+    event: RawEvent,
+) {
+    match sender.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(TrySendError::Disconnected(_)) => stop.store(true, Ordering::SeqCst),
+    }
+}
+
+pub fn record_with_stop(
+    output_name: Option<String>,
+    max_seconds: Option<u64>,
+    stop: Arc<AtomicBool>,
+) -> Result<Script> {
+    crate::input::ensure_supported()?;
+    crate::util::reset_interrupt();
+    let (sender, worker, dropped) = spawn_worker(output_name, Arc::clone(&stop))?;
+    let started = Instant::now();
+    let result = record_events(&sender, &dropped, &stop, max_seconds, started);
+    stop.store(true, Ordering::SeqCst);
+    drop(sender);
+    let script_result = worker.join().map_err(|_| anyhow!("录制工作线程异常退出"))?;
+    let script = script_result?;
+    result?;
+    let dropped_count = dropped.load(Ordering::Relaxed);
+    if dropped_count > 0 {
+        bail!("录制期间丢弃了 {dropped_count} 个事件，未生成可能不完整的脚本，请重试。")
+    }
+    Ok(script)
+}
+
+#[cfg(target_os = "windows")]
+fn record_events(
+    sender: &SyncSender<RawEvent>,
+    dropped: &Arc<AtomicUsize>,
+    stop: &Arc<AtomicBool>,
+    max_seconds: Option<u64>,
+    started: Instant,
+) -> Result<()> {
+    use std::cell::RefCell;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, GetKeyboardState, ToUnicode,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    };
+
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PostThreadMessageW, HHOOK, WM_NULL,
+    };
+
+    struct HookGuard(HHOOK);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.0);
+            }
+        }
+    }
+
+    thread_local! {
+        static SENDER: RefCell<Option<SyncSender<RawEvent>>> = const { RefCell::new(None) };
+        static DROPPED: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+        static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    }
+    struct TlsGuard;
+    impl Drop for TlsGuard {
+        fn drop(&mut self) {
+            SENDER.with(|slot| *slot.borrow_mut() = None);
+            DROPPED.with(|slot| *slot.borrow_mut() = None);
+            STOP.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _tls_guard = TlsGuard;
+    SENDER.with(|slot| *slot.borrow_mut() = Some(sender.clone()));
+    DROPPED.with(|slot| *slot.borrow_mut() = Some(Arc::clone(dropped)));
+    STOP.with(|slot| *slot.borrow_mut() = Some(Arc::clone(stop)));
+
+    unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && (wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize) {
+            let event = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let key_code = map_windows_key(event.vkCode);
+            if key_code == ESCAPE_STOP_KEY_CODE {
+                STOP.with(|slot| {
+                    if let Some(stop) = slot.borrow().as_ref() {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                });
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            let mut state = [0_u8; 256];
+            let _ = unsafe { GetKeyboardState(&mut state) };
+            let mut buffer = [0_u16; 8];
+            let length =
+                unsafe { ToUnicode(event.vkCode, event.scanCode, Some(&state), &mut buffer, 0) };
+            let chars = if length > 0 {
+                Zeroizing::new(String::from_utf16_lossy(&buffer[..length as usize]))
+            } else {
+                Zeroizing::new(String::new())
+            };
+            let raw = RawEvent {
+                at: Instant::now(),
+                kind: RawKind::Key {
+                    key_code,
+                    raw_code: Some(event.scanCode as u16),
+                    flags: modifier_flags(),
+                    chars,
+                },
+            };
+            SENDER.with(|slot| {
+                if let Some(sender) = slot.borrow().as_ref() {
+                    DROPPED.with(|dropped| {
+                        if let Some(dropped) = dropped.borrow().as_ref() {
+                            STOP.with(|stop| {
+                                if let Some(stop) = stop.borrow().as_ref() {
+                                    send_event(sender, dropped, stop, raw);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        }
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let button = match wparam.0 as u32 {
+                WM_LBUTTONDOWN => Some(MouseButton::Left),
+                WM_RBUTTONDOWN => Some(MouseButton::Right),
+                WM_MBUTTONDOWN => Some(MouseButton::Middle),
+                _ => None,
+            };
+            if let Some(button) = button {
+                let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let point: POINT = event.pt;
+                let raw = RawEvent {
+                    at: Instant::now(),
+                    kind: RawKind::Mouse {
+                        x: point.x as f64,
+                        y: point.y as f64,
+                        button,
+                        flags: modifier_flags(),
+                    },
+                };
+                SENDER.with(|slot| {
+                    if let Some(sender) = slot.borrow().as_ref() {
+                        DROPPED.with(|dropped| {
+                            if let Some(dropped) = dropped.borrow().as_ref() {
+                                STOP.with(|stop| {
+                                    if let Some(stop) = stop.borrow().as_ref() {
+                                        send_event(sender, dropped, stop, raw);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    fn modifier_flags() -> u64 {
+        let mut flags = 0;
+        unsafe {
+            if GetAsyncKeyState(0x10) < 0 {
+                flags |= SHIFT;
+            }
+            if GetAsyncKeyState(0x11) < 0 {
+                flags |= CONTROL;
+            }
+            if GetAsyncKeyState(0x12) < 0 {
+                flags |= OPTION;
+            }
+            if GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0 {
+                flags |= COMMAND;
+            }
+        }
+        flags
+    }
+
+    fn map_windows_key(key: u32) -> u16 {
+        match key {
+            0x10 => 56,
+            0x11 => 59,
+            0x12 => 58,
+            0x5B | 0x5C => 55,
+            0x08 => 51,
+            0x09 => 48,
+            0x0D => 36,
+            0x1B => 53,
+            0x20 => 49,
+            0x21 => 116,
+            0x22 => 121,
+            0x23 => 119,
+            0x24 => 115,
+            0x25 => 123,
+            0x26 => 126,
+            0x27 => 124,
+            0x28 => 125,
+            0x2E => 117,
+            0x70 => 122,
+            0x71 => 120,
+            0x72 => 99,
+            0x73 => 118,
+            0x74 => 96,
+            0x75 => 97,
+            0x76 => 98,
+            0x77 => 100,
+            0x78 => 101,
+            0x79 => 109,
+            0x7A => 103,
+            0x7B => 111,
+            _ => u16::MAX,
+        }
+    }
+
+    let result = (|| -> Result<()> {
+        let _keyboard = HookGuard(
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) }
+                .context("创建键盘全局钩子失败")?,
+        );
+        let _mouse = HookGuard(
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) }
+                .context("创建鼠标全局钩子失败")?,
+        );
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher_exit = Arc::clone(&watcher_stop);
+        let operation_stop = Arc::clone(stop);
+        let watcher_started = started;
+        let watcher = thread::spawn(move || {
+            while !watcher_exit.load(Ordering::SeqCst)
+                && !operation_stop.load(Ordering::SeqCst)
+                && !interrupted()
+                && !max_seconds.is_some_and(|seconds| {
+                    watcher_started.elapsed() >= Duration::from_secs(seconds)
+                })
+            {
+                thread::sleep(Duration::from_millis(20));
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, WM_NULL, WPARAM(0), LPARAM(0));
+                }
+            }
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        });
+        let mut loop_error = None;
+        loop {
+            if stop.load(Ordering::SeqCst)
+                || interrupted()
+                || max_seconds
+                    .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
+            {
+                break;
+            }
+            let mut message = MSG::default();
+            let status = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            if status.0 == 0 {
+                break;
+            }
+            if status.0 == -1 {
+                loop_error = Some(anyhow!("Windows 消息循环失败"));
+                break;
+            }
+            if stop.load(Ordering::SeqCst)
+                || interrupted()
+                || max_seconds
+                    .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
+            {
+                break;
+            }
+        }
+        watcher_stop.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
+        if let Some(error) = loop_error {
+            return Err(error);
+        }
+        Ok(())
+    })();
+    SENDER.with(|slot| *slot.borrow_mut() = None);
+    DROPPED.with(|slot| *slot.borrow_mut() = None);
+    STOP.with(|slot| *slot.borrow_mut() = None);
+    result
+}
+
+#[cfg(target_os = "linux")]
+const X11_ESCAPE_KEYCODE: u32 = 9;
+
+#[cfg(target_os = "linux")]
+fn record_events(
+    sender: &SyncSender<RawEvent>,
+    dropped: &Arc<AtomicUsize>,
+    stop: &Arc<AtomicBool>,
+    max_seconds: Option<u64>,
+    started: Instant,
+) -> Result<()> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xinput::{ConnectionExt as _, EventMask, XIEventMask};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::Event;
+
+    let (connection, screen_index) = x11rb::connect(None).context("连接 X11 失败")?;
+    let screen = &connection.setup().roots[screen_index];
+    let root = screen.root;
+    connection
+        .xinput_xi_query_version(2, 2)?
+        .reply()
+        .context("XInput2 初始化失败")?;
+    let mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS;
+    connection.xinput_xi_select_events(
+        root,
+        &[EventMask {
+            deviceid: 0,
+            mask: vec![mask],
+        }],
+    )?;
+    connection.flush()?;
+
+    while !stop.load(Ordering::SeqCst)
+        && !interrupted()
+        && max_seconds.is_none_or(|seconds| started.elapsed() < Duration::from_secs(seconds))
+    {
+        let Some(event) = connection.poll_for_event()? else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let pointer = match connection.query_pointer(root) {
+            Ok(cookie) => cookie.reply()?,
+            Err(error) => return Err(error.into()),
+        };
+        let flags = linux_modifier_flags(pointer.mask);
+        match event {
+            Event::XinputRawKeyPress(event) => {
+                if event.detail == X11_ESCAPE_KEYCODE {
+                    stop.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if is_x11_modifier(event.detail as u8) {
+                    continue;
+                }
+                send_event(
+                    sender,
+                    dropped,
+                    stop,
+                    RawEvent {
+                        at: Instant::now(),
+                        kind: RawKind::Key {
+                            key_code: u16::MAX,
+                            raw_code: Some(event.detail as u16),
+                            flags,
+                            chars: Zeroizing::new(String::new()),
+                        },
+                    },
+                );
+            }
+            Event::XinputRawButtonPress(event) => {
+                let button = match event.detail {
+                    1 => MouseButton::Left,
+                    2 => MouseButton::Middle,
+                    3 => MouseButton::Right,
+                    _ => continue,
+                };
+                let (x, y) = match (raw_axis(&event, 0), raw_axis(&event, 1)) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => (pointer.root_x as f64, pointer.root_y as f64),
+                };
+                send_event(
+                    sender,
+                    dropped,
+                    stop,
+                    RawEvent {
+                        at: Instant::now(),
+                        kind: RawKind::Mouse {
+                            x,
+                            y,
+                            button,
+                            flags,
+                        },
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn raw_axis(event: &x11rb::protocol::xinput::RawButtonPressEvent, wanted: usize) -> Option<f64> {
+    let mut axis = 0;
+    for byte in &event.valuator_mask {
+        for bit in 0..32 {
+            if byte & (1 << bit) == 0 {
+                continue;
+            }
+            if axis == wanted {
+                let value = event.axisvalues_raw.get(axis)?;
+                return Some(value.integral as f64 + value.frac as f64 / 4_294_967_296.0);
+            }
+            axis += 1;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_modifier_flags(state: x11rb::protocol::xproto::KeyButMask) -> u64 {
+    let mut flags = 0;
+    if state.contains(x11rb::protocol::xproto::KeyButMask::SHIFT) {
+        flags |= SHIFT;
+    }
+    if state.contains(x11rb::protocol::xproto::KeyButMask::CONTROL) {
+        flags |= CONTROL;
+    }
+    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD1) {
+        flags |= OPTION;
+    }
+    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD4) {
+        flags |= COMMAND;
+    }
+    flags
+}
+
+#[cfg(target_os = "linux")]
+fn is_x11_modifier(key: u8) -> bool {
+    matches!(
+        key,
+        37 | 50 | 64 | 105 | 108 | 133 | 134 | 203 | 205 | 206 | 207 | 208
+    )
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn record_events(
+    _sender: &SyncSender<RawEvent>,
+    _dropped: &AtomicUsize,
+    _stop: &AtomicBool,
+    _max_seconds: Option<u64>,
+    _started: Instant,
+) -> Result<()> {
+    bail!("当前平台不支持全局录制")
+}

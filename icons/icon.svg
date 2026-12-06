@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">rust-aut automation loop icon</title>
+  <desc id="desc">A dark rounded-square app icon with an orange automation loop, a play button, and a cyan cross-platform node.</desc>
+  <defs>
+    <linearGradient id="background" x1="128" y1="64" x2="920" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#18233F"/>
+      <stop offset="0.55" stop-color="#0C1326"/>
+      <stop offset="1" stop-color="#070B16"/>
+    </linearGradient>
+    <radialGradient id="highlight" cx="0" cy="0" r="1" gradientTransform="translate(284 220) rotate(51) scale(560)">
+      <stop offset="0" stop-color="#5EE7FF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#5EE7FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="loop" x1="338" y1="250" x2="728" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFB25B"/>
+      <stop offset="0.52" stop-color="#FF7A59"/>
+      <stop offset="1" stop-color="#FF5C7A"/>
+    </linearGradient>
+    <linearGradient id="play" x1="438" y1="386" x2="606" y2="638" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD08A"/>
+      <stop offset="1" stop-color="#FF6B6B"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(132 132) scale(0.7421875)">
+    <rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#background)"/>
+    <rect x="1" y="1" width="1022" height="1022" rx="223" fill="url(#highlight)"/>
+    <g transform="translate(512 512) scale(1.18) translate(-512 -512)">
+      <path d="M704 704A236 236 0 1 1 704 320" fill="none" stroke="url(#loop)" stroke-width="72" stroke-linecap="round"/>
+      <path d="M688 320L748 368L704 416Z" fill="#FF8A65" stroke="#FF8A65" stroke-width="28" stroke-linejoin="round"/>
+      <path d="M438 386L622 512L438 638Z" fill="url(#play)" stroke="url(#play)" stroke-width="36" stroke-linejoin="round"/>
+      <circle cx="704" cy="704" r="42" fill="#67E8F9"/>
+      <circle cx="704" cy="704" r="17" fill="#0C1326"/>
+    </g>
+  </g>
+</svg>

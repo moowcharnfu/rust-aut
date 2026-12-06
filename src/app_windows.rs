@@ -1,0 +1,312 @@
+use std::collections::HashSet;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use windows::core::BOOL;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    SetForegroundWindow,
+};
+
+use super::{AppNotFound, RunningApp};
+use crate::script::AppRef;
+
+unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
+    let windows = &mut *(parameter.0 as *mut Vec<HWND>);
+    if IsWindowVisible(hwnd).as_bool() {
+        windows.push(hwnd);
+    }
+    BOOL(1)
+}
+
+fn visible_windows() -> Vec<HWND> {
+    let mut windows = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        );
+    }
+    windows
+}
+
+fn pid_for_hwnd(hwnd: HWND) -> i32 {
+    let mut pid = 0_u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid as i32
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buffer = [0_u16; 512];
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) } as usize;
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+fn executable_path(pid: i32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let mut buffer = vec![0_u16; 32_768];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        result.ok()?;
+        Some(String::from_utf16_lossy(&buffer[..size as usize]))
+    }
+}
+
+fn executable_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+pub fn running_apps() -> Result<Vec<RunningApp>> {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    for hwnd in visible_windows() {
+        let pid = pid_for_hwnd(hwnd);
+        if pid == 0 || !seen.insert(pid) {
+            continue;
+        }
+        let path = executable_path(pid).unwrap_or_default();
+        let name = if path.is_empty() {
+            window_title(hwnd)
+        } else {
+            executable_name(&path)
+        };
+        if !name.is_empty() {
+            apps.push(RunningApp { pid, name });
+        }
+    }
+    Ok(apps)
+}
+
+pub fn owner_name(pid: i32) -> Option<String> {
+    executable_path(pid).map(|path| executable_name(&path))
+}
+
+pub fn localized_name(pid: i32) -> Option<String> {
+    owner_name(pid)
+}
+
+pub fn frontmost_pid() -> Option<i32> {
+    Some(pid_for_hwnd(unsafe { GetForegroundWindow() }))
+}
+
+pub fn bundle_id(pid: i32) -> Option<String> {
+    executable_path(pid)
+}
+
+pub fn process_start(pid: i32) -> Option<u64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let mut creation = std::mem::zeroed();
+        let mut exit = std::mem::zeroed();
+        let mut kernel = std::mem::zeroed();
+        let mut user = std::mem::zeroed();
+        let result = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        result.ok()?;
+        let ticks = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        Some(ticks / 10_000_000 - 11_644_473_600)
+    }
+}
+
+pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> Result<()> {
+    let hwnd = visible_windows()
+        .into_iter()
+        .find(|hwnd| pid_for_hwnd(*hwnd) == pid)
+        .with_context(|| format!("应用没有可见窗口，PID={pid}"))?;
+    let deadline =
+        Instant::now() + Duration::from_secs(5).min(super::remaining_budget(replay_deadline)?);
+    loop {
+        super::check_progress(stop, replay_deadline)?;
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if pid_for_hwnd(unsafe { GetForegroundWindow() }) == pid {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("激活应用超时，PID={pid}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn launch(
+    app: &AppRef,
+    wait_ms: u64,
+    stop: &Arc<AtomicBool>,
+    replay_deadline: Instant,
+) -> Result<i32> {
+    super::check_progress(stop, replay_deadline)?;
+    let deadline = (Instant::now() + Duration::from_millis(wait_ms)).min(replay_deadline);
+    match resolve_pid(app) {
+        Ok(pid) => return super::wait_for_ax_ready(pid, stop, deadline),
+        Err(error) if error.downcast_ref::<super::AppNotFound>().is_some() => {}
+        Err(error) => return Err(error),
+    }
+    let mut launched_child = if let Some(executable) = &app.bundle_id {
+        let mut command = Command::new(executable);
+        crate::session::sanitize_browser_command(&mut command);
+        Some(command.spawn().context("启动应用失败")?)
+    } else {
+        let mut command = Command::new("explorer");
+        command.arg(&app.name);
+        crate::session::sanitize_browser_command(&mut command);
+        let mut child = command.spawn().context("启动应用失败")?;
+        wait_for_launch_command(&mut child, stop, deadline)?;
+        None
+    };
+    if let Some(child) = launched_child.as_mut() {
+        let pid = child.id() as i32;
+        if executable_path(pid).is_some() {
+            loop {
+                if let Err(error) = super::check_progress(stop, replay_deadline) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+                if visible_windows()
+                    .iter()
+                    .any(|window| pid_for_hwnd(*window) == pid)
+                {
+                    return super::wait_for_ax_ready(pid, stop, deadline);
+                }
+                if child.try_wait().context("检查启动进程失败")?.is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("等待应用窗口启动超时，PID={pid}");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    loop {
+        super::check_progress(stop, replay_deadline)?;
+        match resolve_pid(app) {
+            Ok(pid) => return super::wait_for_ax_ready(pid, stop, replay_deadline),
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error).context("等待应用启动超时");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_launch_command(
+    child: &mut std::process::Child,
+    stop: &AtomicBool,
+    replay_deadline: Instant,
+) -> Result<std::process::ExitStatus> {
+    let deadline =
+        Instant::now() + Duration::from_secs(5).min(super::remaining_budget(replay_deadline)?);
+    loop {
+        if let Err(error) = super::check_progress(stop, replay_deadline) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        if let Some(status) = child.try_wait().context("等待启动命令失败")? {
+            if !status.success() {
+                bail!("启动应用失败: explorer（退出码 {status}）");
+            }
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("启动应用命令超时");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn ensure_process_start(pid: i32, expected: Option<u64>) -> Result<()> {
+    if let Some(expected) = expected {
+        let actual = process_start(pid).context("无法确认应用进程启动时间，拒绝复用")?;
+        if expected != actual {
+            bail!("应用进程启动时间不匹配，拒绝复用");
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_pid(app: &AppRef) -> Result<i32> {
+    if let Some(pid) = app.pid {
+        if let Some(path) = executable_path(pid) {
+            let name = executable_name(&path);
+            let same_name = name.eq_ignore_ascii_case(&app.name);
+            let same_bundle = app
+                .bundle_id
+                .as_ref()
+                .is_none_or(|expected| path.eq_ignore_ascii_case(expected));
+            if !same_bundle || (!same_name && app.bundle_id.is_none()) {
+                bail!("录制 PID {pid} 仍存在，但应用身份不匹配，拒绝复用");
+            }
+            ensure_process_start(pid, app.process_start)?;
+            return Ok(pid);
+        }
+    }
+    let apps = running_apps()?;
+    let mut matches = apps.iter().filter(|item| {
+        if let Some(expected) = &app.bundle_id {
+            executable_path(item.pid).is_some_and(|path| path.eq_ignore_ascii_case(expected))
+        } else {
+            item.name.eq_ignore_ascii_case(&app.name)
+        }
+    });
+    let Some(found) = matches.next() else {
+        return Err(AppNotFound {
+            name: app.name.clone(),
+        }
+        .into());
+    };
+    if matches.next().is_some() {
+        bail!("存在多个匹配应用实例，拒绝猜测");
+    }
+    Ok(found.pid)
+}
+
+pub fn open_privacy_pane(kind: &str) -> Result<()> {
+    let url = match kind {
+        "Privacy_Accessibility" => "ms-settings:easeofaccess-keyboard",
+        "Privacy_ListenEvent" => "ms-settings:privacy-microphone",
+        _ => "ms-settings:privacy",
+    };
+    let mut command = Command::new("explorer");
+    crate::session::sanitize_browser_command(&mut command);
+    let mut child = command.arg(url).spawn().context("打开系统设置失败")?;
+    wait_for_launch_command(
+        &mut child,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    Ok(())
+}

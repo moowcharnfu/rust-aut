@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>rust-aut</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark"><span></span></div>
+        <div>
+          <h1>rust-aut</h1>
+          <p>全自动 UI 自动化录制与回放 @https://github.com/moowcharnfu/rust-aut</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="permissionButton" class="status-pill">检查权限</button>
+        <button id="openButton" class="button secondary">打开脚本</button>
+        <button id="recordButton" class="button primary">开始录制</button>
+        <button id="stopButton" class="button danger" disabled>停止录制</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar panel">
+        <div class="panel-heading">
+          <div>
+            <h2>脚本</h2>
+            <p id="scriptCount">0 个脚本</p>
+          </div>
+          <button id="refreshButton" class="icon-button" title="刷新">↻</button>
+        </div>
+        <div id="scriptList" class="script-list"></div>
+        <div class="sidebar-footer">
+          <span>默认目录</span>
+          <code>~/rust-aut/scripts</code>
+        </div>
+      </aside>
+
+      <section class="editor panel">
+        <div class="editor-heading">
+          <div>
+            <h2 id="scriptTitle">未选择脚本</h2>
+            <p id="scriptPath">打开或录制一个脚本开始</p>
+          </div>
+          <div class="editor-actions">
+            <button id="saveButton" class="button secondary" disabled>保存</button>
+            <button id="dryRunButton" class="button secondary" disabled>Dry Run</button>
+            <button id="replayButton" class="button primary" disabled>回放</button>
+          </div>
+        </div>
+        <div id="emptyState" class="empty-state">
+          <div class="empty-icon">⌘</div>
+          <h3>从一个脚本开始</h3>
+          <p>打开现有 JSON 脚本，或点击“开始录制”创建新流程。</p>
+        </div>
+        <div id="steps" class="steps hidden"></div>
+      </section>
+
+      <aside class="inspector panel">
+        <section class="inspector-section">
+          <h2>回放选项</h2>
+          <label class="field">
+            <span>速度</span>
+            <input id="speedInput" type="number" min="0.01" step="0.1" value="1" />
+          </label>
+          <label class="check-field">
+            <input id="strictInput" type="checkbox" />
+            <span>失败立即停止</span>
+          </label>
+          <label class="check-field">
+            <input id="fallbackInput" type="checkbox" />
+            <span>允许坐标回退</span>
+          </label>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-title">
+            <h2>Cookie 配置校验</h2>
+            <span class="runtime-badge">不执行会话</span>
+          </div>
+          <label class="field">
+            <span>Cookie JSON</span>
+            <textarea id="cookieInput" rows="5" spellcheck="false" autocomplete="off" placeholder='[{"name":"session","value":"...","domain":"example.com","path":"/"}]'></textarea>
+          </label>
+          <button id="validateSessionButton" class="button secondary full">校验 Cookie 配置</button>
+          <p class="hint">桌面端当前仅校验结构，不启动浏览器或应用会话；完整执行请使用 CLI session run。秘密不会写入脚本。</p>
+        </section>
+
+        <section class="inspector-section log-section">
+          <h2>日志</h2>
+          <div id="log" class="log" aria-live="polite"></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <span id="statusText" role="status" aria-live="polite">就绪</span>
+      <span id="permissionText">权限未知</span>
+    </footer>
+
+    <div id="secretModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="secretTitle">
+      <div class="modal panel">
+        <h2 id="secretTitle">运行时密码</h2>
+        <p id="secretHint" class="hint">密码仅用于本次回放，不会写入脚本或日志。</p>
+        <div id="secretFields"></div>
+        <div class="modal-actions">
+          <button id="secretCancel" class="button secondary">取消</button>
+          <button id="secretConfirm" class="button primary">开始回放</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
