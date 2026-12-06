@@ -100,8 +100,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
-      - name: Test
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -175,8 +173,14 @@ jobs:
           workspaces: ". -> target"
       - name: Check MSRV
         run: cargo check --locked --target ${{ matrix.target }}
-      - name: Test MSRV
-        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Test MSRV 
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked --target ${{ matrix.target }}
+          else
+            cargo test --locked --target ${{ matrix.target }}
+          fi
 
   installers:
     name: Installers (${{ matrix.name }})
