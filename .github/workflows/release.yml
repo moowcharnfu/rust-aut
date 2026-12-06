@@ -523,7 +523,7 @@ jobs:
     # job 级 if 不能引用 env 上下文（只有 step 级可以）；这里用真值判断而非
     # "!= ''"，因为非 dispatch 事件里 github.event.inputs.release_tag 是 null，
     # 而 null != '' 在表达式里成立，会让每次 push 都误触发发布。
-    if: ${{ github.ref_type == 'tag' || github.event.inputs.release_tag }}
+    if: github.ref_type == 'tag' || github.event.inputs.release_tag
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
