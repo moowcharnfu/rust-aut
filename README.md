@@ -206,6 +206,7 @@ cargo build --release --locked
 
 ## 发布
 
+<<<<<<< HEAD
 GitHub Actions 使用 release-please 管理版本、CHANGELOG 和 Release。请先在仓库 Secrets 中配置 `RELEASE_PLEASE_TOKEN`，然后使用 Conventional Commits 提交到 `main`。
 
 发布工作流会：
@@ -214,6 +215,16 @@ GitHub Actions 使用 release-please 管理版本、CHANGELOG 和 Release。请�
 2. 合并发布 PR 后创建新版本 Release。
 3. CI 在 Intel 与 Apple Silicon runner 上分别执行格式、Clippy、测试和原生 Release 构建；上传资产前再执行双架构、minos 和签名 preflight。
 4. 完整 CI（含四平台 fmt/Clippy/test/Release、MSRV 与 Universal）通过后，各平台仅上传已验证的 Actions artifact；最终任务单独下载三类 artifact、校验必需文件与 SHA256，全部成功后才统一上传 Release。正式 Release 不上传未单独公证的 macOS 通用便携 tar，该包仅用于 `-dev` 开发资产。
+=======
+仓库只保留一条 GitHub Actions 工作流 `.github/workflows/release.yml`（名称 `CI & Release`）。版本号由 `Cargo.toml` 决定，推送 `v<版本号>` 标签即发布；使用 Conventional Commits 提交到 `main`，CHANGELOG 手工维护。
+
+发布工作流会：
+
+1. 每次 `push main` 与每个 PR 跑四平台 fmt/Clippy/test/原生 Release 构建，外加 Rust 1.89 MSRV 门禁。
+2. 同一次运行用 Tauri Bundler 产出 macOS Universal `.app`/`.dmg`、Windows MSI/NSIS、Linux DEB/AppImage，作为 Actions artifact 常驻可下载。
+3. 标签推送（或手动填写 `release_tag`）时增加 `publish` 作业：先校验标签指向本次构建的提交、正式标签版本与 `Cargo.toml` 一致，再下载三类 artifact 复核文件数量、非空与 SHA256/GPG。
+4. 上传在 Draft 状态下完成，确认 `.dmg`/`.msi`/`.exe`/`.deb`/`.AppImage` 全部就位后才解除草稿；任一步失败则 Release 保持 Draft 或不创建，不会出现"Release 存在但资产为空"。正式 Release 不上传未单独公证的 macOS 通用便携 tar，该包仅用于 `-dev` 开发资产。
+>>>>>>> b3b4c5c (关联仓库：合并 CI 工作流、补充文档与部署目标配置)
 
 ### 签名与多机分发
 
@@ -221,8 +232,13 @@ GitHub Actions 使用 release-please 管理版本、CHANGELOG 和 Release。请�
 - macOS：正式发布使用 Developer ID Application 证书，并通过 `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID` 完成公证；CI 构建后重新导入临时 keychain 校验实际签名者。
 - Windows：正式发布使用 Authenticode 代码签名证书；CI 从 `WINDOWS_SIGNING_PFX`、`WINDOWS_SIGNING_PASSWORD`、`WINDOWS_SIGNING_THUMBPRINT` 导入并签名，`WINDOWS_TIMESTAMP_URL` 可选。
 - Linux：正式 Release 强制 `GPG_PRIVATE_KEY` 与 `GPG_PASSPHRASE`，DEB/AppImage/便携包生成并验证 `.asc`；所有安装包与便携包均提供 SHA256。
+<<<<<<< HEAD
 - 上传前 Release 临时转为 Draft，全部资产上传成功后才重新发布；失败时不会出现“已公开的部分资产”。
 - 仅名称严格以 `-dev` 结尾的 Tag 可手动设置 `allow_unsigned=true` 上传未签名/ad-hoc 开发资产，且不覆盖已有同名资产。
+=======
+- 上传全程在 Draft 状态下进行，确认资产齐全后才解除草稿；失败时不会出现“已公开的部分资产”。
+- 仅名称严格以 `-dev` 结尾的 Tag 允许未签名/ad-hoc 开发资产（流水线由标签名推导签名模式，无独立开关）；正式 `v*` 标签缺少任一平台签名 Secrets 会在构建阶段直接失败。同名资产重跑时覆盖，因此同一标签的产物始终来自同一提交。
+>>>>>>> b3b4c5c (关联仓库：合并 CI 工作流、补充文档与部署目标配置)
 - 本机自签名证书只用于稳定本机 TCC 授权，不写入仓库，也不应分发给其他用户。
 
 ## 当前限制
