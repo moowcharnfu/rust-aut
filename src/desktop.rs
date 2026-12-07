@@ -230,18 +230,22 @@ struct StaticServer {
 
 impl StaticServer {
     fn start() -> Result<Self, String> {
+        eprintln!("DBG S1 bind");
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|error| format!("启动本地 UI 服务失败: {error}"))?;
         let address = listener
             .local_addr()
             .map_err(|error| format!("读取本地 UI 地址失败: {error}"))?;
+        eprintln!("DBG S2 bound {address}");
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("设置本地 UI 非阻塞模式失败: {error}"))?;
+        eprintln!("DBG S3 nonblocking");
         let mut listeners = vec![listener];
         if let Some(v6) = bind_ipv6_loopback(address.port()) {
             listeners.push(v6);
         }
+        eprintln!("DBG S4 v6 done");
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let expected_hosts = vec![
@@ -250,29 +254,39 @@ impl StaticServer {
             format!("[::1]:{}", address.port()),
         ];
         let thread = thread::spawn(move || {
+            eprintln!("DBG W0 worker start");
             while !worker_stop.load(Ordering::SeqCst) {
                 let mut served = false;
                 for listener in &listeners {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            eprintln!("DBG W1 accepted");
                             serve_ui(stream, &expected_hosts);
+                            eprintln!("DBG W2 serve_ui returned");
                             served = true;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => return,
+                        Err(error) => {
+                            eprintln!("DBG W3 accept err {error}");
+                            return;
+                        }
                     }
                 }
                 if !served {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
+            eprintln!("DBG W4 worker exit");
         });
-        Ok(Self {
+        eprintln!("DBG S5 spawned");
+        let server = Self {
             url: Url::parse(&format!("http://localhost:{}/", address.port()))
                 .map_err(|error| error.to_string())?,
             stop,
             thread: Some(thread),
-        })
+        };
+        eprintln!("DBG S6 url ok");
+        Ok(server)
     }
 }
 
@@ -297,27 +311,35 @@ fn bind_ipv6_loopback(_port: u16) -> Option<TcpListener> {
 
 impl Drop for StaticServer {
     fn drop(&mut self) {
+        eprintln!("DBG X1 drop");
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        eprintln!("DBG X2 join done");
     }
 }
 
 fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
+    eprintln!("DBG U1 enter");
     // Darwin 上 accept 出的套接字继承监听套接字的非阻塞标志，
     // 不恢复阻塞则读超时失效，请求字节尚未到达就被判为错误并断开。
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    eprintln!("DBG U2 flags set");
     let mut request = Vec::new();
     let mut buffer = [0_u8; 1024];
     let started = std::time::Instant::now();
     let mut complete = false;
     while request.len() < 4096 && started.elapsed() < Duration::from_millis(1500) {
         match stream.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => {
+                eprintln!("DBG U3 eof");
+                break;
+            }
             Ok(count) => {
+                eprintln!("DBG U4 read {count}");
                 request.extend_from_slice(&buffer[..count]);
                 if request.windows(4).any(|window| window == b"\r\n\r\n") {
                     complete = true;
@@ -330,14 +352,23 @@ fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
                     std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return,
+                ) =>
+            {
+                eprintln!("DBG U5 retry {}", error.kind());
+            }
+            Err(error) => {
+                eprintln!("DBG U6 read err {error}");
+                return;
+            }
         }
     }
+    eprintln!("DBG U7 complete={complete}");
     if !complete {
         return;
     }
+    eprintln!("DBG U8 parsing");
     let request = String::from_utf8_lossy(&request);
+    eprintln!("DBG U9 parsed len={}", request.len());
     let host_ok = request.lines().skip(1).any(|line| {
         let mut parts = line.splitn(2, ':');
         parts
@@ -348,9 +379,12 @@ fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
                 .map(str::trim)
                 .is_some_and(|value| expected_hosts.iter().any(|host| host == value))
     });
+    eprintln!("DBG U10 host_ok={host_ok}");
     if !host_ok {
+        eprintln!("DBG U11 write 403");
         let _ = stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        eprintln!("DBG U12 403 done");
         return;
     }
     let path = request
@@ -381,6 +415,7 @@ fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
+    eprintln!("DBG U13 200 written");
 }
 
 fn main() {
@@ -949,10 +984,20 @@ mod tests {
         format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
     }
 
+    fn connect_v4(port: u16) -> std::net::TcpStream {
+        eprintln!("DBG C1 connect {port}");
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        eprintln!("DBG C2 connected");
+        stream
+    }
+
     fn response_from(mut stream: std::net::TcpStream, host: &str, path: &str) -> String {
+        eprintln!("DBG T1 writing request");
         stream.write_all(request(host, path).as_bytes()).unwrap();
+        eprintln!("DBG T2 written, reading");
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
+        eprintln!("DBG T3 read done len={}", response.len());
         response
     }
 
@@ -965,11 +1010,7 @@ mod tests {
         let server = StaticServer::start().expect("启动静态服务器失败");
         let host = format!("localhost:{}", port(&server));
 
-        let v4 = response_from(
-            std::net::TcpStream::connect(("127.0.0.1", port(&server))).unwrap(),
-            &host,
-            "/",
-        );
+        let v4 = response_from(connect_v4(port(&server)), &host, "/");
         assert!(v4.starts_with("HTTP/1.1 200 OK"), "IPv4 响应异常: {v4}");
         assert!(v4.contains("<!doctype html>"));
 
@@ -994,7 +1035,7 @@ mod tests {
     fn keeps_connection_for_slow_request_headers() {
         let server = StaticServer::start().expect("启动静态服务器失败");
         let host = format!("localhost:{}", port(&server));
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port(&server))).unwrap();
+        let mut stream = connect_v4(port(&server));
 
         // 单次读超时 300ms，慢客户端必须靠 deadline 内的重试存活
         std::thread::sleep(Duration::from_millis(650));
@@ -1010,11 +1051,7 @@ mod tests {
     #[test]
     fn rejects_foreign_host() {
         let server = StaticServer::start().expect("启动静态服务器失败");
-        let response = response_from(
-            std::net::TcpStream::connect(("127.0.0.1", port(&server))).unwrap(),
-            "rebuild.example",
-            "/",
-        );
+        let response = response_from(connect_v4(port(&server)), "rebuild.example", "/");
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
     }
 }
