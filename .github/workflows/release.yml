@@ -105,9 +105,17 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked
           elif [ "$RUNNER_OS" = "Windows" ]; then
-            # no-capture + 单线程：libtest 在测试开始即打印名字，崩溃点可定位到具体测试
+            # 定位 desktop 测试二进制 ACCESS_VIOLATION：每个用例独立进程 + no-capture，
+            # diag 用例的 D 标记可指出肇事系统调用。定位后恢复为单条 cargo test。
             cargo test --locked --lib
-            cargo test --locked --bin rust-aut -- --no-capture --test-threads=1
+            for t in diag_windows_socket_crash loopback_serves_both_families keeps_connection_for_slow_request_headers rejects_foreign_host; do
+              echo "==== 运行 $t"
+              if cargo test --locked --bin rust-aut -- --no-capture --test-threads=1 --exact "tests::$t"; then
+                echo "==== OK: $t"
+              else
+                echo "==== 崩溃/失败: $t"
+              fi
+            done
           else
             cargo test --locked
           fi

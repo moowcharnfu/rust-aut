@@ -1003,4 +1003,59 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
     }
+
+    // 临时诊断用例：定位 Windows desktop 测试二进制 ACCESS_VIOLATION（run #26 起），
+    // 每个系统调用前打印 D 标记，崩溃时最后一条即肇事调用。定位后删除。
+    #[test]
+    fn diag_windows_socket_crash() {
+        eprintln!("D1 bind-v4");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("D1 bind 失败");
+        eprintln!("D2 local-addr");
+        let address = listener.local_addr().expect("D2 local_addr 失败");
+        eprintln!("D3 set-nonblocking");
+        listener
+            .set_nonblocking(true)
+            .expect("D3 set_nonblocking 失败");
+        eprintln!("D4 bind-v6");
+        let v6 = bind_ipv6_loopback(address.port());
+        eprintln!("D5 bind-v6 结果: {}", v6.is_some());
+        let mut listeners = vec![listener];
+        if let Some(v6) = v6 {
+            listeners.push(v6);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        eprintln!("D6 spawn-worker");
+        let worker = thread::spawn(move || {
+            eprintln!("D7 worker-线程已启动");
+            while !worker_stop.load(Ordering::SeqCst) {
+                for listener in &listeners {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            eprintln!("D8 worker-accept 成功");
+                            drop(stream);
+                            return;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(error) => {
+                            eprintln!("D8 worker-accept 错误: {error}");
+                            return;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!("D9 worker-退出");
+        });
+        eprintln!("D10 client-connect");
+        let stream = std::net::TcpStream::connect(("127.0.0.1", address.port()))
+            .expect("D10 client connect 失败");
+        eprintln!("D11 client-已连接");
+        drop(stream);
+        thread::sleep(Duration::from_millis(80));
+        stop.store(true, Ordering::SeqCst);
+        eprintln!("D12 join-worker");
+        let _ = worker.join();
+        eprintln!("D13 全部完成");
+    }
 }
