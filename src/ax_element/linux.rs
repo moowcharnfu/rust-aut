@@ -361,9 +361,8 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
         .map_err(|error| AXError::Failed(error.to_string()))?
         .reply()
         .map_err(|error| AXError::Failed(error.to_string()))?;
-    for bytes in reply.value.chunks_exact(4).rev() {
-        let window =
-            x11rb::protocol::xproto::Window::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+    for bytes in reply.value.as_chunks::<4>().0.iter().rev() {
+        let window = x11rb::protocol::xproto::Window::from(u32::from_le_bytes(*bytes));
         let attributes = connection
             .get_window_attributes(window)
             .map_err(|error| AXError::Failed(error.to_string()))?

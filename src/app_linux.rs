@@ -86,8 +86,10 @@ fn property_string(reply: GetPropertyReply) -> Option<String> {
     Some(String::from_utf16_lossy(
         &reply
             .value
-            .chunks_exact(2)
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| u16::from_le_bytes(*bytes))
             .collect::<Vec<_>>(),
     ))
 }
@@ -159,8 +161,8 @@ fn managed_windows(connection: &impl RustConnection, root: Window) -> Result<Vec
                 connection.get_property(false, root, atom.atom, Atom::from(33_u32), 0, 4096)
             {
                 if let Ok(reply) = cookie.reply() {
-                    for bytes in reply.value.chunks_exact(4) {
-                        windows.push(Window::from(u32::from_le_bytes(bytes.try_into().unwrap())));
+                    for bytes in reply.value.as_chunks::<4>().0 {
+                        windows.push(Window::from(u32::from_le_bytes(*bytes)));
                     }
                 }
             }

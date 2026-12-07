@@ -398,10 +398,7 @@ fn record_events(
             thread::sleep(Duration::from_millis(10));
             continue;
         };
-        let pointer = match connection.query_pointer(root) {
-            Ok(cookie) => cookie.reply()?,
-            Err(error) => return Err(error.into()),
-        };
+        let pointer = connection.query_pointer(root)?.reply()?;
         let flags = linux_modifier_flags(pointer.mask);
         match event {
             Event::XinputRawKeyPress(event) => {
