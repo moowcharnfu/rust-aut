@@ -104,6 +104,10 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            # no-capture + 单线程：libtest 在测试开始即打印名字，崩溃点可定位到具体测试
+            cargo test --locked --lib
+            cargo test --locked --bin rust-aut -- --no-capture --test-threads=1
           else
             cargo test --locked
           fi
