@@ -1,4 +1,4 @@
-name: Build Installers
+name: Build and Release Installers
 
 on:
   push:
@@ -14,18 +14,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: installers-${{ github.ref }}
+  group: rust-aut-installers-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   TAURI_CLI_VERSION: "1.5.1"
-  # 让 linuxdeploy 在没有可用 FUSE 挂载时使用解包模式。
   APPIMAGE_EXTRACT_AND_RUN: "1"
 
 jobs:
   build:
-    name: Build ${{ matrix.name }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
 
@@ -36,7 +35,6 @@ jobs:
           - name: macOS Universal
             os: macos-15
             target: universal-apple-darwin
-            rust_targets: x86_64-apple-darwin,aarch64-apple-darwin
             config: tauri.macos.conf.json
             bundles: app,dmg
             artifact: installer-macos
@@ -44,7 +42,7 @@ jobs:
           - name: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            rust_targets: x86_64-pc-windows-msvc
+            rust-target: x86_64-pc-windows-msvc
             config: tauri.windows.conf.json
             bundles: msi,nsis
             artifact: installer-windows
@@ -52,26 +50,33 @@ jobs:
           - name: Linux x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            rust_targets: x86_64-unknown-linux-gnu
+            rust-target: x86_64-unknown-linux-gnu
             config: tauri.linux.conf.json
             bundles: deb,appimage
             artifact: installer-linux
 
     steps:
-      - name: Check out source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Install Rust targets
+        if: runner.os != 'macOS'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }}
+          targets: ${{ matrix.rust-target }}
+
+      - name: Install macOS Rust targets
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install Linux system dependencies
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -79,62 +84,130 @@ jobs:
             build-essential \
             curl \
             file \
+            libappindicator3-dev \
             libasound2-dev \
-            libatspi2.0-dev \
             libayatana-appindicator3-dev \
             libdbus-1-dev \
             libfuse2 \
+            librsvg2-dev \
             libssl-dev \
             libwebkit2gtk-4.0-dev \
             libx11-dev \
             libxi-dev \
             libxtst-dev \
             libxdo-dev \
-            librsvg2-dev \
             patchelf \
             wget
 
-      - name: Cache Rust build
+      - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
 
-      - name: Build installers
+      - name: Build macOS Universal installers
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
 
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+          MACOSX_DEPLOYMENT_TARGET=10.15 \
+            cargo build --release --locked \
+              --target x86_64-apple-darwin \
+              --bins
+
+          MACOSX_DEPLOYMENT_TARGET=11.0 \
+            cargo build --release --locked \
+              --target aarch64-apple-darwin \
+              --bins
+
+          mkdir -p dist
+
+          for binary in rust-aut rust-aut-cli; do
+            lipo -create \
+              "target/x86_64-apple-darwin/release/$binary" \
+              "target/aarch64-apple-darwin/release/$binary" \
+              -output "dist/$binary"
+
+            chmod +x "dist/$binary"
+            codesign --force --sign - "dist/$binary"
+
+            test -x "dist/$binary"
+            lipo -archs "dist/$binary"
+          done
+
+          npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
+            --ci \
+            --target universal-apple-darwin \
+            --config "${{ matrix.config }}" \
+            --bundles "${{ matrix.bundles }}"
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npx --yes "@tauri-apps/cli@${env:TAURI_CLI_VERSION}" build `
+            --ci `
+            --target "${{ matrix.target }}" `
+            --config "${{ matrix.config }}" `
+            --bundles "${{ matrix.bundles }}"
+
+      - name: Build Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
           npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --ci \
             --target "${{ matrix.target }}" \
             --config "${{ matrix.config }}" \
             --bundles "${{ matrix.bundles }}"
 
-      - name: Verify installer files exist
+      - name: Verify macOS installer
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-
           bundle_dir="target/${{ matrix.target }}/release/bundle"
           test -d "$bundle_dir"
 
-          case "$RUNNER_OS" in
-            macOS)
-              find "$bundle_dir" -type f -name '*.dmg' -print -quit | grep -q .
-              ;;
-            Windows)
-              find "$bundle_dir" -type f -name '*.msi' -print -quit | grep -q .
-              find "$bundle_dir" -type f -name '*.exe' -print -quit | grep -q .
-              ;;
-            Linux)
-              find "$bundle_dir" -type f -name '*.deb' -print -quit | grep -q .
-              find "$bundle_dir" -type f -name '*.AppImage' -print -quit | grep -q .
-              ;;
-          esac
+          dmg_count=$(find "$bundle_dir" -type f -name '*.dmg' | wc -l | tr -d ' ')
+          app_count=$(find "$bundle_dir" -type f -name '*.app' -prune | wc -l | tr -d ' ')
 
+          test "$dmg_count" -ge 1
+          test "$app_count" -ge 1
           find "$bundle_dir" -type f -print
 
-      - name: Upload installer artifact
+      - name: Verify Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundleDir = "target/${{ matrix.target }}/release/bundle"
+          $msiCount = @(Get-ChildItem $bundleDir -Recurse -Filter "*.msi").Count
+          $exeCount = @(Get-ChildItem $bundleDir -Recurse -Filter "*.exe").Count
+
+          if ($msiCount -lt 1) { throw "未生成 MSI 安装包" }
+          if ($exeCount -lt 1) { throw "未生成 NSIS 安装包" }
+
+          Get-ChildItem $bundleDir -Recurse -File
+
+      - name: Verify Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="target/${{ matrix.target }}/release/bundle"
+          test -d "$bundle_dir"
+
+          deb_count=$(find "$bundle_dir" -type f -name '*.deb' | wc -l | tr -d ' ')
+          appimage_count=$(find "$bundle_dir" -type f -name '*.AppImage' | wc -l | tr -d ' ')
+
+          test "$deb_count" -ge 1
+          test "$appimage_count" -ge 1
+          find "$bundle_dir" -type f -print
+
+      - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -147,18 +220,20 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
     permissions:
       contents: write
 
     steps:
-      - name: Download installer artifacts
+      - name: Download installers
         uses: actions/download-artifact@v4
         with:
           pattern: installer-*
           path: release-assets
           merge-multiple: true
 
-      - name: Publish installers
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
