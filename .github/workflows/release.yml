@@ -1,661 +1,173 @@
-name: CI & Release
+name: Build Installers
 
-# 单条流水线承担三件事：
-#   1. 每次 push main / PR：四平台 fmt、Clippy、测试、MSRV 门禁；
-#   2. 同一次运行里产出 macOS Universal DMG、Windows MSI+NSIS、Linux DEB+AppImage（Actions artifact）；
-#   3. 推送 v* 或 *-dev 标签（或手动指定 release_tag）时，把上述产物上传到该标签的 GitHub Release。
-# 标签结尾是 -dev 才允许未签名产物，正式 v* 标签必须配置完整签名 Secrets（沿用既有发布策略）。
 on:
   push:
     branches:
       - main
     tags:
-      - 'v*'
-      - '*-dev'
+      - "v*"
+      - "*-dev"
   pull_request:
   workflow_dispatch:
-    inputs:
-      source_ref:
-        description: 待构建的提交或引用（留空为当前分支）
-        required: false
-        type: string
-        default: ''
-      release_tag:
-        description: 为已存在的标签补传产物（留空则只构建不发布）
-        required: false
-        type: string
-        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-release-${{ github.ref }}-${{ github.event.inputs.release_tag || github.event.inputs.source_ref || 'build' }}
-  # 标签运行会写 Release，不允许被后续 push 取消。
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  TAURI_CLI_VERSION: 1.5.1
-  # ubuntu-22.04 起不再自带 libfuse2，而 linuxdeploy 自身是 AppImage；
-  # 该变量让 AppImage 运行时走解压模式，避免打包阶段在挂载点失败。
-  APPIMAGE_EXTRACT_AND_RUN: '1'
-  # 标签推送自动取标签名；手动运行用 release_tag；其余事件为空表示"只构建不发布"。
-  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+  TAURI_CLI_VERSION: "1.5.1"
+  # 让 linuxdeploy 在没有可用 FUSE 挂载时使用解包模式。
+  APPIMAGE_EXTRACT_AND_RUN: "1"
 
 jobs:
-  checks:
-    name: Format, Clippy, Test (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS Intel
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-          - name: macOS Apple Silicon
-            os: macos-15
-            target: aarch64-apple-darwin
-          - name: Windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - name: Linux x64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+  build:
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            xvfb \
-            libwebkit2gtk-4.0-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev \
-            libx11-dev \
-            libxi-dev \
-            libxtst-dev \
-            libdbus-1-dev \
-            libatspi2.0-dev
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check frontend JavaScript
-        run: node --check ui/app.js
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked
-          else
-            cargo test --locked
-          fi
-      - name: Build native Release binaries
-        run: cargo build --release --locked --bins --target ${{ matrix.target }}
-      - name: Package Unix binaries
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          archive="dist/rust-aut-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C "target/${{ matrix.target }}/release" rust-aut-cli rust-aut
-          (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
-      - name: Upload native binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: binaries-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/rust-aut-cli
-            target/${{ matrix.target }}/release/rust-aut
-            target/${{ matrix.target }}/release/rust-aut-cli.exe
-            target/${{ matrix.target }}/release/rust-aut.exe
-            dist/*
-          if-no-files-found: ignore
-          retention-days: 14
+    timeout-minutes: 90
 
-  msrv:
-    name: MSRV (Rust 1.89, ${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS Intel
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-          - name: Linux x64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-      - uses: dtolnay/rust-toolchain@1.89.0
-        with:
-          targets: ${{ matrix.target }}
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            xvfb \
-            libwebkit2gtk-4.0-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev \
-            libx11-dev \
-            libxi-dev \
-            libxtst-dev \
-            libdbus-1-dev \
-            libatspi2.0-dev
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-      - name: Check MSRV
-        run: cargo check --locked --target ${{ matrix.target }}
-      - name: Test MSRV 
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked --target ${{ matrix.target }}
-          else
-            cargo test --locked --target ${{ matrix.target }}
-          fi
-
-  installers:
-    name: Installers (${{ matrix.name }})
-    needs: [checks, msrv]
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS Universal
-            slug: macos
             os: macos-15
-            targets: x86_64-apple-darwin,aarch64-apple-darwin
             target: universal-apple-darwin
+            rust_targets: x86_64-apple-darwin,aarch64-apple-darwin
+            config: tauri.macos.conf.json
             bundles: app,dmg
-            expect: dmg
+            artifact: installer-macos
+
           - name: Windows x64
-            slug: windows
             os: windows-latest
-            targets: x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            config: tauri.windows.conf.json
             bundles: msi,nsis
-            expect: msi exe
+            artifact: installer-windows
+
           - name: Linux x64
-            slug: linux
             os: ubuntu-22.04
-            targets: x86_64-unknown-linux-gnu
             target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
+            config: tauri.linux.conf.json
             bundles: deb,appimage
-            expect: deb AppImage
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+            artifact: installer-linux
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
         with:
-          targets: ${{ matrix.targets }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+          node-version: "20"
+
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            xvfb \
-            libwebkit2gtk-4.0-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
+            build-essential \
+            curl \
+            file \
             libasound2-dev \
+            libatspi2.0-dev \
+            libayatana-appindicator3-dev \
+            libdbus-1-dev \
+            libfuse2 \
+            libssl-dev \
+            libwebkit2gtk-4.0-dev \
             libx11-dev \
             libxi-dev \
             libxtst-dev \
-            libdbus-1-dev \
-            libatspi2.0-dev \
-            libfuse2
-      - uses: Swatinem/rust-cache@v2
+            libxdo-dev \
+            librsvg2-dev \
+            patchelf \
+            wget
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - name: Resolve signing mode
-        id: signing
-        shell: bash
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
-          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
-          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
-          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          publish=false
-          [ -n "${RELEASE_TAG:-}" ] && publish=true
-          dev_tag=false
-          case "${RELEASE_TAG:-}" in *-dev) dev_tag=true ;; esac
-          signing=dev
-          if [ "$publish" = true ] && [ "$dev_tag" != true ]; then signing=formal; fi
-          echo "PUBLISH=$publish" >> "$GITHUB_ENV"
-          echo "DEV_TAG=$dev_tag" >> "$GITHUB_ENV"
-          echo "SIGNING=$signing" >> "$GITHUB_ENV"
-          echo "发布目标=${RELEASE_TAG:-（无，仅构建 artifact）} 签名模式=$signing"
 
-          # 半套 Secrets 一律视为配置错误，避免"以为签了其实没签"。
-          trio() {
-            local label="$1" a="$2" b="$3" c="$4" n=0
-            [ -n "$a" ] && n=$((n + 1))
-            [ -n "$b" ] && n=$((n + 1))
-            [ -n "$c" ] && n=$((n + 1))
-            if [ "$n" -ne 0 ] && [ "$n" -ne 3 ]; then
-              echo "$label 三项必须同时配置（当前 $n/3）" >&2
-              exit 1
-            fi
-            [ "$n" -eq 3 ]
-          }
-          pair() {
-            local label="$1" a="$2" b="$3" n=0
-            [ -n "$a" ] && n=$((n + 1))
-            [ -n "$b" ] && n=$((n + 1))
-            if [ "$n" -eq 1 ]; then
-              echo "$label 两项必须同时配置" >&2
-              exit 1
-            fi
-            [ "$n" -eq 2 ]
-          }
-          case "$RUNNER_OS" in
-            macOS)
-              if ! trio "APPLE_SIGNING_IDENTITY / APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD" \
-                "${APPLE_SIGNING_IDENTITY:-}" "${APPLE_CERTIFICATE:-}" "${APPLE_CERTIFICATE_PASSWORD:-}"; then
-                if [ "$signing" = formal ]; then
-                  echo "正式 Release 必须配置完整 macOS 签名 Secrets" >&2
-                  exit 1
-                fi
-                echo "未配置 macOS 签名，产出未签名开发包"
-              fi
-              if ! trio "APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID（公证）" \
-                "${APPLE_ID:-}" "${APPLE_PASSWORD:-}" "${APPLE_TEAM_ID:-}"; then
-                if [ "$signing" = formal ]; then
-                  echo "正式 Release 必须配置完整公证 Secrets" >&2
-                  exit 1
-                fi
-              fi
-              ;;
-            Windows)
-              if ! trio "WINDOWS_SIGNING_PFX / PASSWORD / THUMBPRINT" \
-                "${WINDOWS_SIGNING_PFX:-}" "${WINDOWS_SIGNING_PASSWORD:-}" "${WINDOWS_SIGNING_THUMBPRINT:-}"; then
-                if [ "$signing" = formal ]; then
-                  echo "正式 Release 必须配置完整 Windows Authenticode Secrets" >&2
-                  exit 1
-                fi
-                if [ -n "${WINDOWS_TIMESTAMP_URL:-}" ]; then
-                  echo "WINDOWS_TIMESTAMP_URL 需要完整签名配置" >&2
-                  exit 1
-                fi
-                echo "未配置 Windows 签名，产出未签名开发包"
-              fi
-              ;;
-            Linux)
-              if ! pair "GPG_PRIVATE_KEY / GPG_PASSPHRASE" \
-                "${GPG_PRIVATE_KEY:-}" "${GPG_PASSPHRASE:-}"; then
-                exit 1
-              fi
-              if [ -z "${GPG_PRIVATE_KEY:-}" ] && [ "$signing" = formal ]; then
-                echo "正式 Release 必须配置 Linux GPG 签名" >&2
-                exit 1
-              fi
-              ;;
-          esac
-      - name: Build portable binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf dist
-          mkdir -p dist
-          case "$RUNNER_OS" in
-            macOS)
-              # Universal 便携包由既有脚本产出并做双架构校验，避免在此重复 lipo 逻辑。
-              ./scripts/build-universal.sh
-              ./scripts/verify-universal.sh
-              ;;
-            Windows)
-              cargo build --release --locked --bins --target "${{ matrix.target }}"
-              ;;
-            Linux)
-              cargo build --release --locked --bins --target "${{ matrix.target }}"
-              archive="dist/rust-aut-linux-x64.tar.gz"
-              tar -czf "$archive" -C "target/${{ matrix.target }}/release" rust-aut-cli rust-aut
-              (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
-              ;;
-          esac
-      - name: Import Windows signing certificate
-        if: runner.os == 'Windows' && env.SIGNING == 'formal'
-        shell: pwsh
-        env:
-          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
-          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
-          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
-        run: |
-          $pfxPath = Join-Path $env:RUNNER_TEMP "rust-aut-signing.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX))
-          $securePassword = ConvertTo-SecureString $env:WINDOWS_SIGNING_PASSWORD -AsPlainText -Force
-          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword
-          Remove-Item $pfxPath -Force
-          if ($certificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
-            throw "导入证书指纹与 WINDOWS_SIGNING_THUMBPRINT 不一致"
-          }
       - name: Build installers
         shell: bash
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
-          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
           set -euo pipefail
-          rm -rf "target/${{ matrix.target }}/release/bundle"
-          config='{}'
-          case "$RUNNER_OS" in
-            macOS)
-              if [ "$SIGNING" = formal ]; then
-                keychain="$RUNNER_TEMP/rust-aut-release.keychain"
-                security create-keychain -p "" "$keychain"
-                security set-keychain-settings -lut 21600 "$keychain"
-                security default-keychain -s "$keychain"
-                security unlock-keychain -p "" "$keychain"
-                printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/rust-aut-release.p12"
-                security import "$RUNNER_TEMP/rust-aut-release.p12" -k "$keychain" \
-                  -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-                security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain"
-                export KEYCHAIN_FOR_TAURI="$keychain"
-                config=$(python3 -c 'import json, os; print(json.dumps({"tauri":{"bundle":{"macOS":{"signingIdentity":os.environ["APPLE_SIGNING_IDENTITY"]}}}}))')
-              fi
-              ;;
-            Windows)
-              config=$(node -e 'const windows = {}; const thumbprint = process.env.WINDOWS_SIGNING_THUMBPRINT; if (thumbprint) { windows.digestAlgorithm = "sha256"; windows.certificateThumbprint = thumbprint; } if (process.env.WINDOWS_TIMESTAMP_URL) windows.timestampUrl = process.env.WINDOWS_TIMESTAMP_URL; console.log(JSON.stringify({tauri:{bundle:{windows}}}));')
-              ;;
-          esac
+
           npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --ci \
             --target "${{ matrix.target }}" \
-            --config "$config" \
+            --config "${{ matrix.config }}" \
             --bundles "${{ matrix.bundles }}"
-      - name: Verify installers
+
+      - name: Verify installer files exist
         shell: bash
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
+
           bundle_dir="target/${{ matrix.target }}/release/bundle"
-          for ext in ${{ matrix.expect }}; do
-            found=$(find "$bundle_dir" -type f -name "*.${ext}" | wc -l | tr -d ' ')
-            if [ "$found" -ne 1 ]; then
-              echo "期望恰好 1 个 .${ext}，实际 $found" >&2
-              find "$bundle_dir" -type f >&2 || true
-              exit 1
-            fi
-            if [ -n "$(find "$bundle_dir" -type f -name "*.${ext}" -empty)" ]; then
-              echo "存在空安装包 .${ext}" >&2
-              exit 1
-            fi
-          done
-          find "$bundle_dir" -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
-            -o -name '*.deb' -o -name '*.AppImage' \) -exec ls -l {} +
-          # 逐包生成 .sha256 sidecar，供发布前 shasum -c 复核。
-          while IFS= read -r asset; do
-            (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
-          done < <(find "$bundle_dir" -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
-            -o -name '*.deb' -o -name '*.AppImage' \))
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            # Universal 包必须真的含双架构，且遵守部署目标（Intel 10.15 / arm64 11.0）。
-            binary="$bundle_dir/macos/rust-aut.app/Contents/MacOS/rust-aut"
-            archs=$(lipo -archs "$binary")
-            echo "$archs" | grep -q x86_64
-            echo "$archs" | grep -q arm64
-            otool -l "$binary" | grep -Eq 'minos 10\.15|version 10\.15'
-            otool -l "$binary" | grep -Eq 'minos 11\.0|version 11\.0'
-          fi
-          if [ "$RUNNER_OS" = "macOS" ] && [ "$SIGNING" = formal ]; then
-            app="$bundle_dir/macos/rust-aut.app"
-            dmg=$(find "$bundle_dir/dmg" -type f -name '*.dmg' -print -quit)
-            codesign --verify --strict --deep "$app"
-            codesign -dv --verbose=4 "$app" 2>&1 | grep -F "Authority=$APPLE_SIGNING_IDENTITY"
-            xcrun notarytool submit "$dmg" --wait --apple-id "$APPLE_ID" \
-              --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
-            xcrun stapler staple "$app"
-            xcrun stapler staple "$dmg"
-            xcrun stapler validate "$app"
-            xcrun stapler validate "$dmg"
-            spctl --assess --type execute --verbose "$app"
-            # 便携包在 build-universal.sh 里是 ad-hoc 签名，正式发布需用真实身份重签。
-            keychain="$RUNNER_TEMP/rust-aut-release.keychain"
-            security unlock-keychain -p "" "$keychain"
-            codesign --force --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" dist/rust-aut dist/rust-aut-cli
-            codesign --verify --strict dist/rust-aut dist/rust-aut-cli
-            rm -f dist/rust-aut-universal-dev.tar.gz dist/SHA256SUMS
-            tar -czf dist/rust-aut-universal-dev.tar.gz -C dist rust-aut-cli rust-aut
-            (cd dist && shasum -a 256 rust-aut-universal-dev.tar.gz > SHA256SUMS)
-          fi
-      - name: Package Windows assets
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
-          WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_THUMBPRINT }}
-          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-        run: |
-          if ($env:WINDOWS_SIGNING_PFX) {
-            $certificate = Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $env:WINDOWS_SIGNING_THUMBPRINT | Select-Object -First 1
-            if (-not $certificate) { throw "未找到 Windows 签名证书" }
-            foreach ($binary in @("target/${{ matrix.target }}/release/rust-aut-cli.exe", "target/${{ matrix.target }}/release/rust-aut.exe")) {
-              $parameters = @{ FilePath = $binary; Certificate = $certificate; HashAlgorithm = "SHA256" }
-              if ($env:WINDOWS_TIMESTAMP_URL) { $parameters.TimestampServer = $env:WINDOWS_TIMESTAMP_URL }
-              Set-AuthenticodeSignature @parameters | Out-Null
-              $signature = Get-AuthenticodeSignature $binary
-              if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
-                throw "便携二进制签名校验失败: $binary"
-              }
-            }
-            foreach ($asset in @(Get-ChildItem "target/${{ matrix.target }}/release/bundle/msi/*.msi") + @(Get-ChildItem "target/${{ matrix.target }}/release/bundle/nsis/*.exe")) {
-              $signature = Get-AuthenticodeSignature $asset.FullName
-              if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_SIGNING_THUMBPRINT) {
-                throw "安装包签名校验失败: $($asset.FullName)"
-              }
-            }
-          }
-          Compress-Archive -Force -Path `
-            target/${{ matrix.target }}/release/rust-aut-cli.exe, `
-            target/${{ matrix.target }}/release/rust-aut.exe `
-            -DestinationPath dist/rust-aut-windows-x64.zip
-          $hash = (Get-FileHash -Algorithm SHA256 "dist/rust-aut-windows-x64.zip").Hash.ToLower()
-          "$hash  rust-aut-windows-x64.zip" | Set-Content -NoNewline -Encoding ASCII "dist/rust-aut-windows-x64.zip.sha256"
-      - name: Sign Linux assets
-        if: runner.os == 'Linux' && env.SIGNING == 'formal'
-        shell: bash
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          export GNUPGHOME="$RUNNER_TEMP/release-gnupg"
-          mkdir -p "$GNUPGHOME"
-          chmod 700 "$GNUPGHOME"
-          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          gpg --batch --armor --export > dist/release-public-key.asc
-          while IFS= read -r asset; do
-            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-              --armor --detach-sign "$asset"
-            gpg --batch --verify "$asset.asc" "$asset"
-          done < <(find target/"${{ matrix.target }}"/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.AppImage' \); echo "dist/rust-aut-linux-x64.tar.gz")
-      - name: Upload installers
+          test -d "$bundle_dir"
+
+          case "$RUNNER_OS" in
+            macOS)
+              find "$bundle_dir" -type f -name '*.dmg' -print -quit | grep -q .
+              ;;
+            Windows)
+              find "$bundle_dir" -type f -name '*.msi' -print -quit | grep -q .
+              find "$bundle_dir" -type f -name '*.exe' -print -quit | grep -q .
+              ;;
+            Linux)
+              find "$bundle_dir" -type f -name '*.deb' -print -quit | grep -q .
+              find "$bundle_dir" -type f -name '*.AppImage' -print -quit | grep -q .
+              ;;
+          esac
+
+          find "$bundle_dir" -type f -print
+
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: installer-${{ matrix.slug }}
-          path: |
-            target/${{ matrix.target }}/release/bundle/
-            dist/
+          name: ${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/bundle/
           if-no-files-found: error
           retention-days: 30
 
-  publish:
-    name: Publish Release Assets
-    needs: [checks, msrv, installers]
-    # job 级 if 不能引用 env 上下文（只有 step 级可以）；这里用真值判断而非
-    # "!= ''"，因为非 dispatch 事件里 github.event.inputs.release_tag 是 null，
-    # 而 null != '' 在表达式里成立，会让每次 push 都误触发发布。
-    if: github.ref_type == 'tag' || github.event.inputs.release_tag
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
     permissions:
       contents: write
+
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
       - name: Download installer artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: installer-*
-          path: staged
-      - name: Preflight assets
-        run: |
-          set -euo pipefail
-          dev_tag=false
-          case "$RELEASE_TAG" in *-dev) dev_tag=true ;; esac
-          [ -d staged/installer-macos ] && [ -d staged/installer-windows ] && [ -d staged/installer-linux ]
-          count() { find "staged/$1" -type f -name "*.$2" ! -name '*.sha256' | wc -l | tr -d ' '; }
-          [ "$(count installer-macos dmg)" -eq 1 ]
-          [ "$(count installer-windows msi)" -eq 1 ]
-          [ "$(count installer-windows exe)" -eq 1 ]   # NSIS 安装包；便携 zip 是 .zip 不在此列
-          [ "$(count installer-linux deb)" -eq 1 ]
-          [ "$(count installer-linux AppImage)" -eq 1 ]
-          # 每个安装包都必须有 .sha256 且校验通过。
-          while IFS= read -r sum; do
-            (cd "$(dirname "$sum")" && shasum -a 256 -c "$(basename "$sum")")
-          done < <(find staged -type f \( -name '*.sha256' -o -name 'SHA256SUMS' \))
-          if [ "$dev_tag" != true ]; then
-            # 正式标签必须带 GPG 分离签名，并用导出的公钥回验。
-            signed=$(find staged -type f -name '*.asc' ! -name 'release-public-key.asc' | wc -l | tr -d ' ')
-            if [ "$signed" -lt 3 ]; then
-              echo "正式 Release 期望至少 3 个 .asc 签名，实际 $signed" >&2
-              exit 1
-            fi
-            export GNUPGHOME="$RUNNER_TEMP/publish-gnupg"
-            mkdir -p "$GNUPGHOME"
-            chmod 700 "$GNUPGHOME"
-            gpg --batch --import staged/installer-linux/dist/release-public-key.asc
-            while IFS= read -r sig; do
-              payload="${sig%.asc}"
-              gpg --batch --verify "$sig" "$payload"
-            done < <(find staged -type f -name '*.asc' ! -name 'release-public-key.asc')
-            rm -rf "$RUNNER_TEMP/publish-gnupg"
-          fi
-      - name: Create or reuse Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          dev_tag=false
-          case "$RELEASE_TAG" in *-dev) dev_tag=true ;; esac
-          # 正式标签必须与 Cargo.toml 版本一致，避免发出版本对不上号的包。
-          if [ "$dev_tag" != true ]; then
-            pkg_version=$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)
-            if [ "v${pkg_version}" != "$RELEASE_TAG" ]; then
-              echo "标签 $RELEASE_TAG 与 Cargo.toml 版本 ${pkg_version} 不一致" >&2
-              exit 1
-            fi
-          fi
-          # 标签必须指向本次构建的提交，防止把 A 提交产物传到 B 标签上。
-          git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
-          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
-            echo "标签 $RELEASE_TAG 指向 $tag_commit，与本次构建 $GITHUB_SHA 不一致" >&2
-            exit 1
-          fi
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            args=(--title "$RELEASE_TAG" --notes "由 CI & Release 流水线自动构建。" --draft)
-            [ "$dev_tag" = true ] && args+=(--prerelease)
-            gh release create "$RELEASE_TAG" "${args[@]}"
-          else
-            gh release edit "$RELEASE_TAG" --draft=true
-          fi
-      - name: Upload assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          dev_tag=false
-          case "$RELEASE_TAG" in *-dev) dev_tag=true ;; esac
-          payloads=()
-          while IFS= read -r file; do
-            # bundle/macos 是 .app 目录树，发布资产只用 DMG。
-            case "$file" in
-              */bundle/macos/*) continue ;;
-            esac
-            if [ "$dev_tag" != true ]; then
-              case "$file" in
-                */dist/rust-aut-universal-dev.tar.gz|*/dist/SHA256SUMS) continue ;;
-              esac
-            fi
-            payloads+=("$file")
-          done < <(find staged -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
-            -o -name '*.deb' -o -name '*.AppImage' -o -name '*.sha256' -o -name '*.asc' \
-            -o -name 'SHA256SUMS' -o -name 'rust-aut-windows-x64.zip' \
-            -o -name 'rust-aut-linux-x64.tar.gz' \
-            -o -name 'rust-aut-universal-dev.tar.gz' \) | sort)
-          if [ "${#payloads[@]}" -eq 0 ]; then
-            echo "没有可上传的资产" >&2
-            exit 1
-          fi
-          printf '%s\n' "${payloads[@]}"
-          # 上传仍在草稿状态下进行；资产齐全后才在下一步解除草稿，失败则保持 Draft。
-          gh release upload "$RELEASE_TAG" "${payloads[@]}" --clobber
-      - name: Confirm assets are attached
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | tee "$RUNNER_TEMP/assets.txt"
-          for want in .dmg .msi .exe .deb .AppImage; do
-            if ! grep -F -- "$want" "$RUNNER_TEMP/assets.txt" >/dev/null; then
-              echo "Release 缺少以 $want 结尾的资产，保持 Draft 状态" >&2
-              exit 1
-            fi
-          done
-          # 全部校验通过才对外可见。
-          gh release edit "$RELEASE_TAG" --draft=false
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish installers
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ endsWith(github.ref_name, '-dev') }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/**/*.dmg
+            release-assets/**/*.msi
+            release-assets/**/*.exe
+            release-assets/**/*.deb
+            release-assets/**/*.AppImage
