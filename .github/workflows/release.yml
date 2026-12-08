@@ -37,7 +37,8 @@ jobs:
             target: x86_64-apple-darwin
             macos_deployment_target: "10.15"
             config: tauri.macos.conf.json
-            bundles: app,dmg
+            bundles: app
+            dmg_arch: x64
             artifact: installer-macos-x86_64
 
           - name: macOS arm64
@@ -45,7 +46,8 @@ jobs:
             target: aarch64-apple-darwin
             macos_deployment_target: "10.15"
             config: tauri.macos.conf.json
-            bundles: app,dmg
+            bundles: app
+            dmg_arch: arm64
             artifact: installer-macos-arm64
 
           - name: Windows x64
@@ -121,6 +123,53 @@ jobs:
             --target "${{ matrix.target }}" \
             --config "${{ matrix.config }}" \
             --bundles "${{ matrix.bundles }}"
+
+      - name: Create macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          bundle_dir="target/${{ matrix.target }}/release/bundle"
+          app_dir="$bundle_dir/macos"
+
+          test -d "$app_dir" || {
+            echo "macOS app bundle directory not found: $app_dir"
+            find "$bundle_dir" -maxdepth 4 -print || true
+            exit 1
+          }
+
+          app=$(find "$app_dir" -maxdepth 1 -type d -name '*.app' -print -quit)
+          test -n "$app" || {
+            echo "No .app bundle found in $app_dir"
+            find "$bundle_dir" -maxdepth 4 -print || true
+            exit 1
+          }
+
+          dmg_dir="$bundle_dir/dmg"
+          dmg_path="$dmg_dir/rust-aut_${{ matrix.dmg_arch }}.dmg"
+
+          mkdir -p "$dmg_dir"
+          rm -f "$dmg_path"
+
+          echo "Creating DMG from: $app"
+          echo "DMG output path: $dmg_path"
+          df -h
+
+          if ! hdiutil create \
+            -volname "rust-aut" \
+            -srcfolder "$app" \
+            -ov \
+            -format UDZO \
+            "$dmg_path"; then
+            echo "hdiutil failed to create the DMG"
+            hdiutil info || true
+            find "$bundle_dir" -maxdepth 4 -print || true
+            exit 1
+          fi
+
+          test -s "$dmg_path"
+          hdiutil imageinfo "$dmg_path"
 
       - name: Verify macOS installers and architecture
         if: runner.os == 'macOS'
