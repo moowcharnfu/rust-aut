@@ -84,7 +84,6 @@ jobs:
             build-essential \
             curl \
             file \
-            libappindicator3-dev \
             libasound2-dev \
             libayatana-appindicator3-dev \
             libdbus-1-dev \
@@ -122,26 +121,22 @@ jobs:
               --target aarch64-apple-darwin \
               --bins
 
-          mkdir -p dist
+          universal_dir="target/universal-apple-darwin/release"
+          mkdir -p "$universal_dir" dist
 
           for binary in rust-aut rust-aut-cli; do
             lipo -create \
               "target/x86_64-apple-darwin/release/$binary" \
               "target/aarch64-apple-darwin/release/$binary" \
-              -output "dist/$binary"
+              -output "$universal_dir/$binary"
 
-            chmod +x "dist/$binary"
-            codesign --force --sign - "dist/$binary"
+            chmod +x "$universal_dir/$binary"
+            codesign --force --sign - "$universal_dir/$binary"
 
-            test -x "dist/$binary"
-            lipo -archs "dist/$binary"
+            cp "$universal_dir/$binary" "dist/$binary"
+            test -x "$universal_dir/$binary"
+            lipo -archs "$universal_dir/$binary"
           done
-
-          npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
-            --ci \
-            --target universal-apple-darwin \
-            --config "${{ matrix.config }}" \
-            --bundles "${{ matrix.bundles }}"
 
       - name: Build Windows installer
         if: runner.os == 'Windows'
