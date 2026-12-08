@@ -104,22 +104,6 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a cargo test --locked
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            # 诊断第三轮：崩溃点在纯 IPv4 调用上随机出现（getsockname/connect），符合
-            # "解绑式禁用 IPv6" 破坏 Winsock provider 链的特征。先恢复绑定再跑；
-            # 若仍崩则读 Application Error 事件拿故障模块名。
-            cargo test --locked --lib
-            echo "==== ms_tcpip6 绑定状态"
-            powershell.exe -NoProfile -Command 'Get-NetAdapterBinding -ComponentID ms_tcpip6 | Format-Table Name,ComponentName,DisplayName,Enabled -AutoSize' || true
-            echo "==== 启用 IPv6 绑定"
-            powershell.exe -NoProfile -Command "Enable-NetAdapterBinding -Name '*' -ComponentID ms_tcpip6" || true
-            if cargo test --locked --bin rust-aut -- --no-capture --test-threads=1; then
-              echo "==== desktop 测试通过"
-            else
-              echo "==== 仍崩溃：提取故障模块"
-              powershell.exe -NoProfile -Command 'Get-WinEvent -LogName Application -MaxEvents 400 | Where-Object { $_.ProviderName -eq "Application Error" } | Select-Object -First 4 -ExpandProperty Message' || true
-              exit 1
-            fi
           else
             cargo test --locked
           fi
