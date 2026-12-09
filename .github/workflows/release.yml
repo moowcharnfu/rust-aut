@@ -44,8 +44,8 @@ jobs:
           - name: macOS arm64
             os: macos-15
             target: aarch64-apple-darwin
-            macos_deployment_target: "10.15"
-            config: tauri.macos.conf.json
+            macos_deployment_target: "11.0"
+            config: tauri.macos-arm64.conf.json
             bundles: app
             dmg_arch: arm64
             artifact: installer-macos-arm64
@@ -148,9 +148,13 @@ jobs:
 
           dmg_dir="$bundle_dir/dmg"
           dmg_path="$dmg_dir/rust-aut_${{ matrix.dmg_arch }}.dmg"
+          dmg_stage=$(mktemp -d "${RUNNER_TEMP}/rust-aut-dmg.XXXXXX")
+          trap 'rm -rf "$dmg_stage"' EXIT
 
           mkdir -p "$dmg_dir"
           rm -f "$dmg_path"
+          ditto "$app" "$dmg_stage/$(basename "$app")"
+          ln -s /Applications "$dmg_stage/Applications"
 
           echo "Creating DMG from: $app"
           echo "DMG output path: $dmg_path"
@@ -158,7 +162,7 @@ jobs:
 
           if ! hdiutil create \
             -volname "rust-aut" \
-            -srcfolder "$app" \
+            -srcfolder "$dmg_stage" \
             -ov \
             -format UDZO \
             "$dmg_path"; then

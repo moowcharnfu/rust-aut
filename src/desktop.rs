@@ -280,7 +280,7 @@ impl StaticServer {
         });
         eprintln!("DBG S5 spawned");
         let server = Self {
-            url: Url::parse(&format!("http://localhost:{}/", address.port()))
+            url: Url::parse(&format!("http://127.0.0.1:{}/", address.port()))
                 .map_err(|error| error.to_string())?,
             stop,
             thread: Some(thread),
@@ -445,7 +445,7 @@ fn main() {
         ])
         .setup(move |app| {
             app.ipc_scope().configure_remote_access(
-                tauri::scope::ipc::RemoteDomainAccessScope::new("localhost")
+                tauri::scope::ipc::RemoteDomainAccessScope::new("127.0.0.1")
                     .allow_on_scheme("http")
                     .add_window("main")
                     .enable_tauri_api(),
