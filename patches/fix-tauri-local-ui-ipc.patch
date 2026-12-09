@@ -1,0 +1,63 @@
+diff --git a/src/desktop.rs b/src/desktop.rs
+--- a/src/desktop.rs
++++ b/src/desktop.rs
+@@ -419,12 +419,8 @@ fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
+ 
+ fn main() {
+     util::install_interrupt_handler().expect("failed to install interrupt handler");
+-    let server = StaticServer::start().expect("failed to start local UI server");
+-    let url = server.url.clone();
+-    let allowed_origin = url.origin().ascii_serialization();
+     let app = tauri::Builder::default()
+         .manage(AppState::default())
+@@ -443,17 +439,11 @@ fn main() {
+             open_privacy
+         ])
+         .setup(move |app| {
+-            app.ipc_scope().configure_remote_access(
+-                tauri::scope::ipc::RemoteDomainAccessScope::new("127.0.0.1")
+-                    .allow_on_scheme("http")
+-                    .add_window("main")
+-                    .enable_tauri_api(),
+-            );
+             let state = app.state::<AppState>();
+             let close_state = state.inner().inner.clone();
+-            let window = WindowBuilder::new(app, "main", WindowUrl::External(url))
++            let window = WindowBuilder::new(app, "main", WindowUrl::App("index.html".into()))
+                 .title("rust-aut")
+                 .inner_size(1120.0, 760.0)
+                 .min_inner_size(860.0, 600.0)
+-                .on_navigation(move |candidate| {
+-                    candidate.origin().ascii_serialization() == allowed_origin
+-                })
+                 .build()?;
+             let close_window = window.clone();
+             let confirm_window = window.clone();
+diff --git a/tauri.conf.json b/tauri.conf.json
+--- a/tauri.conf.json
++++ b/tauri.conf.json
+@@ -11,23 +11,8 @@
+   "tauri": {
+     "windows": [],
+     "security": {
+-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'",
+-      "dangerousRemoteDomainIpcAccess": [
+-        {
+-          "scheme": "http",
+-          "domain": "localhost",
+-          "windows": ["main"],
+-          "plugins": [],
+-          "enableTauriAPI": true
+-        },
+-        {
+-          "scheme": "http",
+-          "domain": "127.0.0.1",
+-          "windows": ["main"],
+-          "plugins": [],
+-          "enableTauriAPI": true
+-        }
+-      ]
++      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+     },
+     "bundle": {
+       "active": true,
