@@ -44,6 +44,13 @@ const FOCUS_SAMPLE_ATTEMPTS: usize = 5;
 const FOCUS_SAMPLE_RETRY_DELAY: Duration = Duration::from_millis(15);
 /// 焦点采样约每 10 ms 一次，同类警告按秒节流，避免刷屏掩盖真实问题。
 const FOCUS_WARNING_THROTTLE: Duration = Duration::from_secs(1);
+/// 事件前后允许的最长采样盲区。浏览器在焦点切入网页控件后要先惰性构建无障碍树，单次
+/// 采样可达 200 ms 以上（实测 Safari 冷采样 51 ms、重试后 180-260 ms），250 ms 会让
+/// 浏览器内打字几乎必然判为"不稳定"并丢弃整段录制。
+const FOCUS_STABILITY_WINDOW: Duration = Duration::from_millis(600);
+/// 等待合格"事件后样本"的上限。只比盲区多一个采样周期：再等下去样本本身也已超出
+/// FOCUS_STABILITY_WINDOW，而 worker 停摆会把后续事件拖过 accept 的 2 秒过期预算。
+const FOCUS_STABILITY_DEADLINE: Duration = Duration::from_millis(800);
 
 thread_local! {
     static LAST_FOCUS_WARNING: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
@@ -198,8 +205,8 @@ impl FocusTracker {
         if self.failed.load(Ordering::SeqCst) {
             bail!("焦点追踪线程异常退出");
         }
-        let window = Duration::from_millis(250);
-        let deadline = at + Duration::from_millis(500);
+        let window = FOCUS_STABILITY_WINDOW;
+        let deadline = at + FOCUS_STABILITY_DEADLINE;
         loop {
             if interrupted() {
                 bail!("用户中断");
@@ -212,10 +219,11 @@ impl FocusTracker {
                     && after.valid_from.duration_since(at) <= window
                 {
                     return match (&before.status, &after.status) {
-                        (Some(left), Some(right))
-                            if same_focus_identity(&left.0, &right.0) && left.1 == right.1 =>
-                        {
-                            Ok(Some(left.clone()))
+                        (Some(left), Some(right)) if same_focus_identity(&left.0, &right.0) => {
+                            // 浏览器在按键之后才补齐 AXPlaceholderValue / AXDOMIdentifier 等语义
+                            // 属性，事件后的样本更完整，所以身份取后样本；secure 取两侧并集，
+                            // 宁可多记 typeSecret 占位也不把密码明文写进脚本。
+                            Ok(Some((right.0.clone(), left.1 || right.1)))
                         }
                         _ => {
                             eprintln!(
@@ -1551,7 +1559,91 @@ mod tests {
     }
 
     #[test]
+    fn focus_tracker_treats_secure_disagreement_as_secure() {
+        let at = Instant::now();
+        let identity = FocusIdentity {
+            pid: 1,
+            role: "AXTextField".to_owned(),
+            subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        let late = FocusIdentity {
+            placeholder: Some("密码".to_owned()),
+            ..identity.clone()
+        };
+        let tracker = FocusTracker {
+            history: Arc::new(Mutex::new(vec![
+                FocusSample {
+                    at: at - Duration::from_millis(20),
+                    valid_from: at - Duration::from_millis(25),
+                    status: Some((identity, false)),
+                },
+                FocusSample {
+                    at: at + Duration::from_millis(20),
+                    valid_from: at + Duration::from_millis(15),
+                    status: Some((late, true)),
+                },
+            ])),
+            stop: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        };
+        let (returned, secure) = tracker.status_at(at).unwrap().expect("secure 不一致不应判为不稳定");
+        assert!(secure, "任一样本为 secure 时保守按安全字段处理");
+        assert_eq!(
+            returned.placeholder.as_deref(),
+            Some("密码"),
+            "身份应取事件后的完整样本"
+        );
+    }
+
+    #[test]
     fn focus_tracker_rejects_identity_change_around_event() {
+        let at = Instant::now();
+        let before = FocusIdentity {
+            pid: 1,
+            role: "AXTextField".to_owned(),
+            subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        let after = FocusIdentity {
+            role: "AXTextArea".to_owned(),
+            ..before.clone()
+        };
+        let tracker = FocusTracker {
+            history: Arc::new(Mutex::new(vec![
+                FocusSample {
+                    at: at - Duration::from_millis(20),
+                    valid_from: at - Duration::from_millis(25),
+                    status: Some((before, false)),
+                },
+                FocusSample {
+                    at: at + Duration::from_millis(20),
+                    valid_from: at + Duration::from_millis(15),
+                    status: Some((after, true)),
+                },
+            ])),
+            stop: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        };
+        assert!(tracker.status_at(at).unwrap().is_none());
+    }
+
+    #[test]
+    fn focus_tracker_accepts_browser_sized_sampling_gap() {
         let at = Instant::now();
         let identity = FocusIdentity {
             pid: 1,
@@ -1568,21 +1660,21 @@ mod tests {
         let tracker = FocusTracker {
             history: Arc::new(Mutex::new(vec![
                 FocusSample {
-                    at: at - Duration::from_millis(20),
-                    valid_from: at - Duration::from_millis(25),
+                    at: at - Duration::from_millis(400),
+                    valid_from: at - Duration::from_millis(460),
                     status: Some((identity.clone(), false)),
                 },
                 FocusSample {
-                    at: at + Duration::from_millis(20),
-                    valid_from: at + Duration::from_millis(15),
-                    status: Some((identity, true)),
+                    at: at + Duration::from_millis(430),
+                    valid_from: at + Duration::from_millis(400),
+                    status: Some((identity, false)),
                 },
             ])),
             stop: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
         };
-        assert!(tracker.status_at(at).unwrap().is_none());
+        assert!(tracker.status_at(at).unwrap().is_some());
     }
 
     #[test]
