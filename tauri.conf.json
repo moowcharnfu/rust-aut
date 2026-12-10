@@ -18,13 +18,6 @@
           "windows": ["main"],
           "plugins": [],
           "enableTauriAPI": true
-        },
-        {
-          "scheme": "http",
-          "domain": "127.0.0.1",
-          "windows": ["main"],
-          "plugins": [],
-          "enableTauriAPI": true
         }
       ]
     },

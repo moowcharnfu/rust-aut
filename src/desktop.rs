@@ -280,7 +280,9 @@ impl StaticServer {
         });
         eprintln!("DBG S5 spawned");
         let server = Self {
-            url: Url::parse(&format!("http://127.0.0.1:{}/", address.port()))
+            // tauri v1 的 IPC scope 用 Url::domain() 匹配，IP 字面量主机返回 None 永远无法加白，
+            // 必须用 localhost；v6 可达性由 bind_ipv6_loopback 保证。
+            url: Url::parse(&format!("http://localhost:{}/", address.port()))
                 .map_err(|error| error.to_string())?,
             stop,
             thread: Some(thread),
@@ -445,7 +447,7 @@ fn main() {
         ])
         .setup(move |app| {
             app.ipc_scope().configure_remote_access(
-                tauri::scope::ipc::RemoteDomainAccessScope::new("127.0.0.1")
+                tauri::scope::ipc::RemoteDomainAccessScope::new("localhost")
                     .allow_on_scheme("http")
                     .add_window("main")
                     .enable_tauri_api(),
