@@ -146,6 +146,10 @@ jobs:
             exit 1
           }
 
+          # WKWebView 的 ATS 会在请求发出前拒绝 http://localhost（10.14+ 打包产物白屏），
+          # tauri v1 无 Info.plist 配置入口，必须在打 DMG 前注入例外并重签。
+          bash scripts/patch-macos-ats.sh "$app"
+
           dmg_dir="$bundle_dir/dmg"
           dmg_path="$dmg_dir/rust-aut_${{ matrix.dmg_arch }}.dmg"
           dmg_stage=$(mktemp -d "${RUNNER_TEMP}/rust-aut-dmg.XXXXXX")
