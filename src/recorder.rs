@@ -375,6 +375,9 @@ struct ScriptBuilder {
     has_secret_placeholder: bool,
     pending_secret_target: Option<Target>,
     focus_tracker: Option<Arc<FocusTracker>>,
+    /// 是否已写入 Click / TypeSecret / Launch 之一，与 Script::validate 的锚点定义保持一致：
+    /// 没有锚点时开头的输入动作会让整个脚本无法保存。
+    has_anchor: bool,
     own_pid: i32,
     warned_secure: bool,
     warned_unsupported: bool,
@@ -608,6 +611,7 @@ impl ScriptBuilder {
                 self.suppressed_identity = None;
                 self.pending_secret_target = None;
             }
+            self.ensure_sampled_anchor(at)?;
             self.push_action(
                 Action::Key {
                     key: key.to_owned(),
@@ -735,6 +739,7 @@ impl ScriptBuilder {
             self.flush_text()?;
             bail!("无法确认按键发生时的稳定焦点，拒绝保存可能不完整的脚本");
         };
+        self.ensure_anchor(&identity, at)?;
         let changed = self
             .secure_identity
             .as_ref()
@@ -801,10 +806,50 @@ impl ScriptBuilder {
         )
     }
 
+    /// 输入动作必须落在 Click / TypeSecret / Launch 之后，否则 Script::validate 会拒绝整个
+    /// 脚本。录制以打字开始时，目标应用只能从焦点样本的 pid 反解。
+    fn ensure_anchor(&mut self, identity: &FocusIdentity, at: Instant) -> Result<()> {
+        if self.has_anchor || identity.pid == self.own_pid {
+            return Ok(());
+        }
+        let Some(name) = app_name_for_pid(identity.pid) else {
+            return Ok(());
+        };
+        let app = AppRef {
+            name,
+            pid: None,
+            process_start: None,
+            bundle_id: crate::app::bundle_id(identity.pid),
+        };
+        self.ensure_launch(&app, at)
+    }
+
+    /// 特殊键分支不经过 ensure_not_secure 的焦点确认，这里尽力补锚点；取不到合格样本时
+    /// 保持原行为，不因此丢弃按键。
+    fn ensure_sampled_anchor(&mut self, at: Instant) -> Result<()> {
+        if self.has_anchor {
+            return Ok(());
+        }
+        let tracker = match self.focus_tracker.as_ref() {
+            Some(tracker) => Arc::clone(tracker),
+            None => return Ok(()),
+        };
+        if let Some((identity, _)) = tracker.status_at(at)? {
+            self.ensure_anchor(&identity, at)?;
+        }
+        Ok(())
+    }
+
     fn push_action(&mut self, action: Action, at: Instant) -> Result<()> {
         self.flush_text()?;
         if self.steps.len() >= crate::script::MAX_STEPS {
             bail!("录制步骤超过上限 {}", crate::script::MAX_STEPS);
+        }
+        if matches!(
+            action,
+            Action::Click { .. } | Action::TypeSecret { .. } | Action::Launch { .. }
+        ) {
+            self.has_anchor = true;
         }
         let delay = self
             .previous_at
@@ -1139,6 +1184,15 @@ fn secret_key(target: &Target) -> Option<String> {
     Some(format!("{normalized}-{:016x}", hasher.finish()))
 }
 
+/// 反解进程的可显示名称：优先 LaunchServices 的本地化名，退化到应用元素的 AXTitle。
+fn app_name_for_pid(pid: i32) -> Option<String> {
+    crate::app::localized_name(pid).or_else(|| {
+        ax::from_pid(pid)
+            .ok()
+            .and_then(|app| ax::string_attr(&app, ax::TITLE))
+    })
+}
+
 fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
     match ax::hit_test(x, y)? {
         Some(element) => {
@@ -1146,11 +1200,7 @@ fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
                 bail!("点击目标 AX 命中超过 2 秒预算");
             }
             let pid = element.pid().context("读取点击目标 PID 失败")?;
-            let app_name = crate::app::localized_name(pid).or_else(|| {
-                ax::from_pid(pid)
-                    .ok()
-                    .and_then(|app| ax::string_attr(&app, ax::TITLE))
-            });
+            let app_name = app_name_for_pid(pid);
             if Instant::now() >= deadline {
                 bail!("点击目标应用解析超过 2 秒预算");
             }
@@ -1594,7 +1644,10 @@ mod tests {
             failed: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
         };
-        let (returned, secure) = tracker.status_at(at).unwrap().expect("secure 不一致不应判为不稳定");
+        let (returned, secure) = tracker
+            .status_at(at)
+            .unwrap()
+            .expect("secure 不一致不应判为不稳定");
         assert!(secure, "任一样本为 secure 时保守按安全字段处理");
         assert_eq!(
             returned.placeholder.as_deref(),
@@ -1762,5 +1815,73 @@ mod tests {
         }
         assert_eq!(script.steps[1].delay_ms, 60);
         assert!(matches!(script.steps[1].action, Action::Key { .. }));
+    }
+
+    #[test]
+    fn anchor_flag_matches_validate_definition() {
+        let mut builder = ScriptBuilder::default();
+        let at = Instant::now();
+        builder
+            .push_action(
+                Action::TypeText {
+                    text: "x".to_owned(),
+                },
+                at,
+            )
+            .unwrap();
+        builder
+            .push_action(
+                Action::Key {
+                    key: "return".to_owned(),
+                    modifiers: Vec::new(),
+                },
+                at,
+            )
+            .unwrap();
+        assert!(!builder.has_anchor, "输入动作不构成锚点");
+        builder
+            .push_action(
+                Action::Click {
+                    target: Target::default(),
+                    click_count: 1,
+                    button: MouseButton::Left,
+                    modifiers: Vec::new(),
+                },
+                at,
+            )
+            .unwrap();
+        assert!(builder.has_anchor, "点击应建立锚点");
+    }
+
+    #[test]
+    fn leading_input_anchor_skips_own_and_unresolvable_apps() {
+        let own_pid = 4_242;
+        let mut builder = ScriptBuilder {
+            own_pid,
+            ..ScriptBuilder::default()
+        };
+        let identity = FocusIdentity {
+            pid: own_pid,
+            role: "AXTextField".to_owned(),
+            subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        builder.ensure_anchor(&identity, Instant::now()).unwrap();
+        assert!(builder.steps.is_empty(), "自身应用的按键本来就被丢弃");
+        let foreign = FocusIdentity {
+            pid: i32::MAX,
+            ..identity
+        };
+        builder.ensure_anchor(&foreign, Instant::now()).unwrap();
+        assert!(
+            builder.steps.is_empty(),
+            "解析不到应用名称时不猜测锚点，交给校验拒绝"
+        );
     }
 }
