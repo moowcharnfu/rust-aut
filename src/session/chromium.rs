@@ -997,6 +997,12 @@ impl ChromiumProvider {
             if let Some(profile) = self.profile.take() {
                 self.profile_path = Some(profile.keep());
             }
+            if let Some(path) = self.profile_path.clone() {
+                if path.starts_with(std::env::temp_dir()) && std::fs::remove_dir_all(&path).is_ok()
+                {
+                    self.profile_path = None;
+                }
+            }
             bail!("浏览器根进程已回收且进程树身份无法确认，保留临时 Profile 并跳过信号");
         }
         let mut first_error = None;

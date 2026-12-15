@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -115,6 +116,48 @@ pub fn bundle_id(pid: i32) -> Option<String> {
     executable_path(pid)
 }
 
+#[derive(Debug)]
+pub enum LaunchTarget {
+    Executable(String),
+    Explorer(String),
+}
+
+fn encode_argument(value: &str) -> Result<Vec<u16>> {
+    let encoded = std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    if encoded.iter().any(|character| *character == 0) {
+        bail!("启动应用参数包含空字符");
+    }
+    Ok(encoded)
+}
+
+pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
+    if let Some(bundle_id) = app.bundle_id.as_deref() {
+        encode_argument(bundle_id)?;
+        let target = std::path::PathBuf::from(bundle_id);
+        if !target.is_absolute()
+            || !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
+            || !running_apps()?.iter().any(|running| {
+                executable_path(running.pid)
+                    .is_some_and(|path| path.eq_ignore_ascii_case(bundle_id))
+            })
+        {
+            bail!("app.bundleId 必须是录制时运行中应用的可执行文件路径");
+        }
+        return Ok(LaunchTarget::Executable(bundle_id.to_owned()));
+    }
+    encode_argument(&app.name)?;
+    if app.name.contains('/') || app.name.contains('\\') {
+        return Err(super::AppNotFound {
+            name: app.name.clone(),
+        }
+        .into());
+    }
+    Ok(LaunchTarget::Explorer(app.name.to_owned()))
+}
+
 pub fn process_start(pid: i32) -> Option<u64> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
@@ -165,17 +208,20 @@ pub fn launch(
         Err(error) if error.downcast_ref::<super::AppNotFound>().is_some() => {}
         Err(error) => return Err(error),
     }
-    let mut launched_child = if let Some(executable) = &app.bundle_id {
-        let mut command = Command::new(executable);
-        crate::session::sanitize_browser_command(&mut command);
-        Some(command.spawn().context("启动应用失败")?)
-    } else {
-        let mut command = Command::new("explorer");
-        command.arg(&app.name);
-        crate::session::sanitize_browser_command(&mut command);
-        let mut child = command.spawn().context("启动应用失败")?;
-        wait_for_launch_command(&mut child, stop, deadline)?;
-        None
+    let mut launched_child = match crate::app::launch_target(app)? {
+        LaunchTarget::Executable(executable) => {
+            let mut command = Command::new(executable);
+            crate::session::sanitize_browser_command(&mut command);
+            Some(command.spawn().context("启动应用失败")?)
+        }
+        LaunchTarget::Explorer(target) => {
+            let mut command = Command::new("explorer");
+            command.arg(target);
+            crate::session::sanitize_browser_command(&mut command);
+            let mut child = command.spawn().context("启动应用失败")?;
+            wait_for_launch_command(&mut child, stop, deadline)?;
+            None
+        }
     };
     if let Some(child) = launched_child.as_mut() {
         let pid = child.id() as i32;

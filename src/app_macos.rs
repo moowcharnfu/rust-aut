@@ -99,6 +99,37 @@ pub fn bundle_id(pid: i32) -> Option<String> {
         .map(|identifier| identifier.to_string())
 }
 
+#[derive(Debug)]
+pub enum LaunchTarget {
+    BundleIdentifier(String),
+    ApplicationName(String),
+}
+
+pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
+    if let Some(bundle_id) = app.bundle_id.as_deref() {
+        if bundle_id.is_empty()
+            || bundle_id.len() > 256
+            || bundle_id.contains('\0')
+            || !bundle_id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+            })
+        {
+            bail!("app.bundleId 无效");
+        }
+        return Ok(LaunchTarget::BundleIdentifier(bundle_id.to_owned()));
+    }
+    let name = app.name.as_str();
+    if name.is_empty()
+        || name.len() > 256
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        bail!("app.name 无效");
+    }
+    Ok(LaunchTarget::ApplicationName(name.to_owned()))
+}
+
 pub fn process_start(pid: i32) -> Option<u64> {
     let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
     application
@@ -265,10 +296,13 @@ pub fn launch(
     let ready_deadline = (Instant::now() + Duration::from_millis(wait_ms)).min(deadline);
     let mut command = Command::new("open");
     crate::session::sanitize_browser_command(&mut command);
-    if let Some(identifier) = &app.bundle_id {
-        command.arg("-b").arg(identifier);
-    } else {
-        command.arg("-a").arg(&app.name);
+    match launch_target(app)? {
+        LaunchTarget::BundleIdentifier(identifier) => {
+            command.arg("-b").arg(identifier);
+        }
+        LaunchTarget::ApplicationName(name) => {
+            command.arg("-a").arg(name);
+        }
     }
     let mut child = command.spawn().context("启动应用失败")?;
     let status = wait_for_command(

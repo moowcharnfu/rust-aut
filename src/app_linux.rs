@@ -249,6 +249,72 @@ pub fn bundle_id(pid: i32) -> Option<String> {
     executable_path(pid)
 }
 
+#[derive(Debug)]
+pub enum LaunchTarget {
+    Executable(String),
+    DesktopEntry(String),
+    XdgOpen(String),
+}
+
+pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
+    if let Some(bundle_id) = app.bundle_id.as_deref() {
+        if bundle_id.contains('\0') {
+            bail!("app.bundleId 无效");
+        }
+        if std::path::Path::new(bundle_id).is_absolute()
+            && std::fs::metadata(bundle_id).is_ok_and(|metadata| metadata.is_file())
+            && running_apps().ok().is_some_and(|apps| {
+                apps.iter().any(|running| {
+                    executable_path(running.pid).is_some_and(|path| path == bundle_id)
+                })
+            })
+        {
+            return Ok(LaunchTarget::Executable(bundle_id.to_owned()));
+        }
+        let entry = bundle_id.rsplit('/').next().unwrap_or(bundle_id);
+        if app.name.ends_with(".desktop") && app.name == entry && validate_desktop_entry(entry)? {
+            return Ok(LaunchTarget::DesktopEntry(entry.to_owned()));
+        }
+        bail!("app.bundleId 必须是录制时运行中应用的可执行文件路径");
+    }
+    let name = app.name.as_str();
+    if name.contains('\0') {
+        bail!("app.name 无效");
+    }
+    if name.ends_with(".desktop") && validate_desktop_entry(name)? {
+        return Ok(LaunchTarget::DesktopEntry(name.to_owned()));
+    }
+    if name.contains('/') {
+        return Err(AppNotFound {
+            name: app.name.clone(),
+        }
+        .into());
+    }
+    Ok(LaunchTarget::XdgOpen(name.to_owned()))
+}
+
+fn validate_desktop_entry(name: &str) -> Result<bool> {
+    let mut roots = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        roots.push(std::path::PathBuf::from(data_home));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(std::path::PathBuf::from(home).join(".local/share"));
+    }
+    roots.extend(
+        ["/usr/local/share", "/usr/share", "/var/lib/snapd/desktop"]
+            .iter()
+            .map(std::path::PathBuf::from),
+    );
+    for root in roots {
+        let path = root.join("applications").join(name);
+        if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn process_start(pid: i32) -> Option<u64> {
     read_process_start(pid)
 }
@@ -378,16 +444,18 @@ pub fn launch(
         Err(error) if error.downcast_ref::<AppNotFound>().is_some() => {}
         Err(error) => return Err(error),
     }
-    let mut command = if let Some(executable) = &app.bundle_id {
-        Command::new(executable)
-    } else {
-        let mut launcher = if app.name.ends_with(".desktop") {
-            Command::new("gtk-launch")
-        } else {
-            Command::new("xdg-open")
-        };
-        launcher.arg(&app.name);
-        launcher
+    let mut command = match launch_target(app)? {
+        LaunchTarget::Executable(executable) => Command::new(executable),
+        LaunchTarget::DesktopEntry(entry) => {
+            let mut command = Command::new("gtk-launch");
+            command.arg(entry.trim_end_matches(".desktop"));
+            command
+        }
+        LaunchTarget::XdgOpen(target) => {
+            let mut command = Command::new("xdg-open");
+            command.arg(target);
+            command
+        }
     };
     crate::session::sanitize_browser_command(&mut command);
     let mut launcher = LaunchGuard::spawn(&mut command)?;

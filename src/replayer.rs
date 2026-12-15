@@ -535,7 +535,14 @@ fn execute_step(
             with_modifiers(
                 enigo,
                 modifiers,
-                |input| Ok(input.raw(*key_code, Direction::Click)?),
+                |input| {
+                    let key_code = if cfg!(target_os = "windows") {
+                        *key_code | 0xff00
+                    } else {
+                        *key_code
+                    };
+                    Ok(input.raw(key_code, Direction::Click)?)
+                },
                 stop,
                 deadline,
             )?;
@@ -897,13 +904,18 @@ fn validate_assert_attribute(attribute: &str) -> Result<()> {
 
 fn is_secure_element(element: &ax::Element) -> Result<bool> {
     let role = ax::try_string_attr(element, ax::ROLE)?.unwrap_or_default();
-    let subrole = ax::try_string_attr(element, ax::SUBROLE)?.unwrap_or_default();
-    let role_description = ax::try_string_attr(element, "AXRoleDescription")?.unwrap_or_default();
-    Ok(ax::has_secure_semantics(&[
-        &role,
-        &subrole,
-        &role_description,
-    ]))
+    Ok(role == "AXSecureTextField"
+        || ax::has_secure_semantics(&[
+            &role,
+            &ax::optional_string_attr(element, ax::SUBROLE).unwrap_or_default(),
+            &ax::optional_string_attr(element, "AXRoleDescription").unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::IDENTIFIER).unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::DESCRIPTION).unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::PLACEHOLDER).unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::TITLE).unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::HELP).unwrap_or_default(),
+            &ax::optional_string_attr(element, ax::DOM_IDENTIFIER).unwrap_or_default(),
+        ]))
 }
 
 fn redact_assert_value(_attribute: &str, value: Option<&str>) -> String {

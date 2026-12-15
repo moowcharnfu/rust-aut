@@ -31,7 +31,7 @@ use crate::ax_element::AXError;
 use crate::script::{Action, AppRef, Modifier, MouseButton, Script, Step, Target, SCRIPT_VERSION};
 use crate::util::{interrupted, now_millis};
 
-const COMMAND: u64 = 0x0001_0000;
+const COMMAND: u64 = 0x0010_0000;
 const SHIFT: u64 = 0x0002_0000;
 const CONTROL: u64 = 0x0004_0000;
 const OPTION: u64 = 0x0008_0000;

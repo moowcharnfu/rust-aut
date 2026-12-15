@@ -237,6 +237,10 @@ fn try_optional_string_attr(element: &AXElement, name: &str) -> Result<Option<St
     }
 }
 
+pub fn optional_string_attr(element: &AXElement, name: &str) -> Option<String> {
+    try_optional_string_attr(element, name).ok().flatten()
+}
+
 pub fn string_attr(element: &AXElement, name: &str) -> Option<String> {
     try_string_attr(element, name).ok().flatten()
 }
@@ -361,7 +365,9 @@ fn element_info_with(
     check_ax_progress(deadline)?;
     let subrole = reader.string(element, SUBROLE)?;
     check_ax_progress(deadline)?;
-    let role_description = reader.string(element, "AXRoleDescription")?;
+    let role_description = try_string_attr(element, "AXRoleDescription")
+        .unwrap_or(None)
+        .filter(|value| !value.is_empty());
     check_ax_progress(deadline)?;
     let title = reader.string(element, TITLE)?;
     check_ax_progress(deadline)?;

@@ -117,10 +117,9 @@ where
         if slot.is_none() {
             *slot = Some(
                 runtime()
-                    .block_on(tokio::time::timeout(
-                        timeout,
-                        AccessibilityConnection::new(),
-                    ))
+                    .block_on(async move {
+                        tokio::time::timeout(timeout, AccessibilityConnection::new()).await
+                    })
                     .map_err(|_| {
                         E::from(atspi::AtspiError::IO(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -135,7 +134,7 @@ where
             .expect("AT-SPI connection initialized")
             .clone();
         runtime()
-            .block_on(tokio::time::timeout(timeout, operation(connection)))
+            .block_on(async move { tokio::time::timeout(timeout, operation(connection)).await })
             .map_err(|_| {
                 E::from(atspi::AtspiError::IO(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,

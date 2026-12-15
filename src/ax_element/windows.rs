@@ -210,9 +210,15 @@ fn role_name(element: &IUIAutomationElement) -> Result<String, AXError> {
     } else if control_type.0 == 50005 {
         "AXDocument"
     } else if control_type.0 == 50033 {
-        "AXSheet"
+        "AXGroup"
     } else if control_type.0 == 50037 {
-        "AXTabGroup"
+        "AXTab"
+    } else if control_type.0 == 50019 {
+        "AXTab"
+    } else if control_type.0 == 50030 {
+        "AXDocument"
+    } else if control_type.0 == 50029 {
+        "AXGroup"
     } else {
         "AXGroup"
     }

@@ -265,6 +265,8 @@ impl Script {
             match &step.action {
                 Action::Launch { app, wait_ms } => {
                     validate_app_ref(app).with_context(|| format!("步骤 {number}"))?;
+                    crate::app::launch_target(app)
+                        .with_context(|| format!("步骤 {number} 的 launch 应用无效"))?;
                     if *wait_ms > MAX_DELAY_MS {
                         bail!("步骤 {number} 的 launch waitMs 超过上限 {MAX_DELAY_MS}");
                     }
