@@ -548,7 +548,7 @@ fn main() {
 fn doctor_status() -> Result<DoctorInfo, String> {
     #[cfg(target_os = "windows")]
     {
-        let scale = windows::Win32::UI::HiDpi::GetDpiForSystem();
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
         if scale != 96 {
             return Err(format!(
                 "Windows CLI 高 DPI 环境坐标不可靠，请在 PerMonitorV2-aware 进程中运行: DPI={scale}"
