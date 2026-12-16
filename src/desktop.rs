@@ -1,9 +1,8 @@
 #![allow(hidden_glob_reexports)]
 
-extern crate self as tauri;
 extern crate tauri as tauri_real;
 
-pub use tauri_real::*;
+use tauri_real::*;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -247,20 +246,18 @@ impl StaticServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let expected_hosts = vec![
+        let expected_hosts = Arc::new(vec![
             format!("localhost:{}", address.port()),
             format!("127.0.0.1:{}", address.port()),
             format!("[::1]:{}", address.port()),
-        ];
+        ]);
         let thread = thread::spawn(move || {
             while !worker_stop.load(Ordering::SeqCst) {
-                let mut served = false;
                 for listener in &listeners {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            serve_ui(stream, &expected_hosts);
-
-                            served = true;
+                            let expected_hosts = Arc::clone(&expected_hosts);
+                            thread::spawn(move || serve_ui(stream, &expected_hosts));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(error) => {
@@ -269,9 +266,7 @@ impl StaticServer {
                         }
                     }
                 }
-                if !served {
-                    thread::sleep(Duration::from_millis(10));
-                }
+                thread::sleep(Duration::from_millis(10));
             }
         });
 
@@ -433,7 +428,7 @@ fn main() {
         ])
         .setup(move |app| {
             app.ipc_scope().configure_remote_access(
-                tauri::scope::ipc::RemoteDomainAccessScope::new("localhost")
+                ipc::RemoteDomainAccessScope::new("localhost")
                     .allow_on_scheme("http")
                     .add_window("main")
                     .enable_tauri_api(),
@@ -510,10 +505,10 @@ fn main() {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(generate_context!())
         .expect("failed to build rust-aut desktop app");
     app.run(move |app: &tauri::AppHandle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        if let RunEvent::ExitRequested { api, .. } = event {
             let state = app.state::<AppState>();
             if state.inner.saving.load(Ordering::SeqCst)
                 && !state.inner.force_close.load(Ordering::SeqCst)

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::ax_element::{AXElement, AXError, AXPoint, AXSize};
 use crate::script::{PathPart, Target, WindowFrame};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 pub use crate::ax_element::AXElement as Element;
 
@@ -291,40 +291,17 @@ impl AttrReader<'_> {
 }
 
 fn ancestry_until(element: &AXElement, deadline: Option<Instant>) -> Result<(Vec<PathPart>, bool)> {
-    let mut parts = Vec::new();
-    let mut ancestors = Vec::new();
-    let mut current = element;
-    let mut terminated = false;
-    for depth in 0..16 {
-        check_ax_progress(deadline)?;
-        let role = try_string_attr(current, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
-        let title = try_optional_string_attr(current, TITLE)?;
-        #[cfg(target_os = "windows")]
-        let is_root = role == "AXWindow";
-        #[cfg(not(target_os = "windows"))]
-        let is_root = role == "AXApplication";
-        parts.push(PathPart { role, title });
-        if is_root {
-            terminated = true;
-            break;
-        }
-        let parent = match current.element_attribute(PARENT) {
-            Ok(parent) => parent,
-            Err(error) if ignorable_error(&error) => break,
-            Err(error) => return Err(error).context("读取 AXParent 失败"),
-        };
-        let Some(parent) = parent else {
-            break;
-        };
-        parent.set_timeout(0.5).context("设置父元素 AX 超时失败")?;
-        ancestors.push(parent);
-        current = ancestors.last().expect("ancestor was just pushed");
-        if depth == 15 {
-            break;
-        }
-    }
-    parts.reverse();
-    Ok((parts, !terminated))
+    let chain = ancestors_until(element, deadline).context("读取目标祖先失败")?;
+    let parts = chain
+        .parts
+        .into_iter()
+        .rev()
+        .map(|ancestor| PathPart {
+            role: ancestor.role,
+            title: ancestor.title,
+        })
+        .collect();
+    Ok((parts, !chain.reached_root))
 }
 
 pub fn element_info(element: &AXElement) -> Result<ElementInfo> {
@@ -722,16 +699,9 @@ fn align_path(expected: &[PathPart], actual: &[PathPart]) -> Option<usize> {
     Some(skipped)
 }
 
-fn never_required(_name: &str) -> bool {
-    false
-}
-
 fn frame_of(element: &AXElement) -> Option<WindowFrame> {
-    let reader = AttrReader {
-        required: &never_required,
-    };
-    let origin = reader.point(element).ok().flatten()?;
-    let size = reader.size(element).ok().flatten()?;
+    let origin = optional_point_attr(element)?;
+    let size = optional_size_attr(element)?;
     let usable = origin
         .iter()
         .chain(size.iter())
@@ -741,32 +711,90 @@ fn frame_of(element: &AXElement) -> Option<WindowFrame> {
     usable.then_some(WindowFrame { origin, size })
 }
 
-/// 录制阶段使用：向上找到目标所属的顶层窗口并记录其几何范围。
-pub fn window_frame_until(element: &AXElement, deadline: Option<Instant>) -> Result<WindowFrame> {
+fn optional_point_attr(element: &AXElement) -> Option<[f64; 2]> {
+    element
+        .point_attribute(POSITION)
+        .ok()
+        .flatten()
+        .map(|AXPoint { x, y }| [x, y])
+}
+
+fn optional_size_attr(element: &AXElement) -> Option<[f64; 2]> {
+    element
+        .size_attribute(SIZE)
+        .ok()
+        .flatten()
+        .map(|AXSize { width, height }| [width, height])
+}
+
+struct ElementAncestor {
+    role: String,
+    title: Option<String>,
+    frame: Option<WindowFrame>,
+}
+
+struct ElementAncestors {
+    parts: Vec<ElementAncestor>,
+    reached_root: bool,
+}
+
+/// 统一祖先遍历：链从元素向根排列，`reached_root` 表示遇到平台约定的根节点。
+fn ancestors_until(element: &AXElement, deadline: Option<Instant>) -> Result<ElementAncestors> {
     let mut ancestors = Vec::new();
     let mut current = element;
-    for _ in 0..16 {
+    let mut parent_holder: Option<AXElement> = None;
+    let mut reached_root = false;
+    for _ in 0..MAX_ANCESTORS {
         check_ax_progress(deadline)?;
         let role = try_string_attr(current, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
-        if role == "AXWindow" {
-            if let Some(frame) = frame_of(current) {
-                return Ok(frame);
-            }
+        let title = try_optional_string_attr(current, TITLE)?;
+        let is_root = root_role(&role);
+        let frame = (role == "AXWindow").then(|| frame_of(current)).flatten();
+        ancestors.push(ElementAncestor { role, title, frame });
+        if is_root {
+            reached_root = true;
             break;
         }
         let parent = match current.element_attribute(PARENT) {
             Ok(parent) => parent,
             Err(error) if ignorable_error(&error) => break,
-            Err(error) => return Err(error).context("读取窗口祖先 AXParent 失败"),
+            Err(error) => return Err(error).context("读取 AXParent 失败"),
         };
-        let Some(parent) = parent else { break };
-        parent
-            .set_timeout(0.5)
-            .context("设置窗口祖先 AX 超时失败")?;
-        ancestors.push(parent);
-        current = ancestors.last().expect("ancestor was just pushed");
+        let Some(parent) = parent else {
+            break;
+        };
+        parent.set_timeout(0.5).context("设置父元素 AX 超时失败")?;
+        current = parent_holder.insert(parent);
     }
-    bail!("未能确定点击目标所属窗口的几何范围");
+    Ok(ElementAncestors {
+        parts: ancestors,
+        reached_root,
+    })
+}
+
+fn root_role(role: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        role == "AXWindow"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        role == "AXApplication"
+    }
+}
+
+const MAX_ANCESTORS: usize = 16;
+
+/// 录制阶段使用：向上找到目标所属的顶层窗口并记录其几何范围。
+pub fn window_frame_until(element: &AXElement, deadline: Option<Instant>) -> Result<WindowFrame> {
+    let chain = ancestors_until(element, deadline).context("读取窗口祖先失败")?;
+    chain
+        .parts
+        .iter()
+        .rev()
+        .find(|ancestor| ancestor.role == "AXWindow")
+        .and_then(|ancestor| ancestor.frame)
+        .ok_or_else(|| anyhow!("未能确定点击目标所属窗口的几何范围"))
 }
 
 /// 回放阶段使用：读一次目标窗口的几何范围。优先按录制窗口标题匹配；

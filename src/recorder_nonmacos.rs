@@ -33,18 +33,21 @@ fn spawn_worker(output_name: Option<String>, stop: Arc<AtomicBool>) -> Result<Wo
                     own_pid: std::process::id() as i32,
                     ..ScriptBuilder::default()
                 };
-                while let Ok(event) = receiver.recv() {
-                    if let Err(error) = builder.accept(event) {
-                        worker_stop.store(true, Ordering::SeqCst);
-                        return Err(error);
+                let builder_result = (|| -> Result<Script> {
+                    while let Ok(event) = receiver.recv() {
+                        if let Err(error) = builder.accept(event) {
+                            return Err(error);
+                        }
                     }
-                }
-                let script = builder.finish(output_name)?;
+                    builder.finish(output_name)
+                })();
                 focus_tracker.stop();
                 if focus_tracker.failed.load(Ordering::SeqCst) {
-                    bail!("焦点追踪线程异常退出，拒绝保存可能不完整的脚本");
+                    return builder_result.map_err(|error| {
+                        error.context("焦点追踪线程异常退出，拒绝保存可能不完整的脚本")
+                    });
                 }
-                Ok(script)
+                builder_result
             }));
         match result {
             Ok(result) => result,

@@ -410,7 +410,7 @@ impl ChromiumProvider {
         let interrupt_stream = stream.try_clone().context("复制 CDP 连接句柄失败")?;
         let handshake_url = ws_url.to_owned();
         let (sender, receiver) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
+        let handshake_thread = std::thread::spawn(move || {
             let _ = sender.send(client(&handshake_url, stream));
         });
         let handshake_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
@@ -437,6 +437,9 @@ impl ChromiumProvider {
             }
         };
         let (mut socket, _response) = handshake.context("CDP WebSocket 握手失败")?;
+        handshake_thread
+            .join()
+            .map_err(|_| anyhow!("CDP WebSocket 握手线程异常退出"))?;
         socket.set_config(|config| {
             config.max_message_size = Some(8 * 1024 * 1024);
             config.max_frame_size = Some(8 * 1024 * 1024);
@@ -728,8 +731,16 @@ impl ChromiumProvider {
                 }
                 Err(error) => return Err(error).context("读取 CDP 响应失败"),
             };
-            let value: Value =
-                serde_json::from_slice(response.as_bytes()).context("解析 CDP 响应失败")?;
+            let value = match serde_json::from_slice::<Value>(response.as_bytes()) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!(
+                        "警告：忽略无法解析的 CDP 文本消息: {error}; message={}",
+                        response.as_str()
+                    );
+                    continue;
+                }
+            };
             if value.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }

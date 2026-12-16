@@ -133,14 +133,15 @@ where
             .as_ref()
             .expect("AT-SPI connection initialized")
             .clone();
-        runtime()
+        let result = runtime()
             .block_on(async move { tokio::time::timeout(timeout, operation(connection)).await })
             .map_err(|_| {
                 E::from(atspi::AtspiError::IO(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "AT-SPI operation timed out",
                 )))
-            })?
+            })?;
+        result
     })
 }
 

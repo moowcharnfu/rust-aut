@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -51,23 +50,27 @@ const FOCUS_STABILITY_WINDOW: Duration = Duration::from_millis(600);
 /// 等待合格"事件后样本"的上限。只比盲区多一个采样周期：再等下去样本本身也已超出
 /// FOCUS_STABILITY_WINDOW，而 worker 停摆会把后续事件拖过 accept 的 2 秒过期预算。
 const FOCUS_STABILITY_DEADLINE: Duration = Duration::from_millis(800);
+const MAX_FOCUS_WARNINGS: usize = 64;
 
-thread_local! {
-    static LAST_FOCUS_WARNING: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
-}
+static LAST_FOCUS_WARNING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 fn warn_focus_failure(message: String) {
-    LAST_FOCUS_WARNING.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|(last, at)| *last == message && at.elapsed() < FOCUS_WARNING_THROTTLE)
-        {
-            return;
-        }
-        *slot = Some((message.clone(), Instant::now()));
-        eprintln!("警告：{message}");
-    });
+    let mut warnings = LAST_FOCUS_WARNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    if warnings
+        .iter()
+        .any(|(last, at)| *last == message && now.duration_since(*at) < FOCUS_WARNING_THROTTLE)
+    {
+        return;
+    }
+    warnings.retain(|(_, at)| now.duration_since(*at) < FOCUS_WARNING_THROTTLE);
+    warnings.push((message.clone(), now));
+    if warnings.len() > MAX_FOCUS_WARNINGS {
+        warnings.remove(0);
+    }
+    eprintln!("警告：{message}");
 }
 
 #[cfg(target_os = "macos")]
@@ -925,14 +928,23 @@ pub fn record_with_stop(
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Script> {
                     let mut builder = ScriptBuilder {
-                        focus_tracker: Some(focus_tracker),
+                        focus_tracker: Some(Arc::clone(&focus_tracker)),
                         own_pid: std::process::id() as i32,
                         ..ScriptBuilder::default()
                     };
-                    while let Ok(event) = receiver.recv() {
-                        builder.accept(event)?;
+                    let builder_result = (|| -> Result<Script> {
+                        while let Ok(event) = receiver.recv() {
+                            builder.accept(event)?;
+                        }
+                        builder.finish(output_name)
+                    })();
+                    focus_tracker.stop();
+                    if focus_tracker.failed.load(Ordering::SeqCst) {
+                        return builder_result.map_err(|error| {
+                            error.context("焦点追踪线程异常退出，拒绝保存可能不完整的脚本")
+                        });
                     }
-                    builder.finish(output_name)
+                    builder_result
                 }));
             let result = match result {
                 Ok(result) => result,
@@ -1103,6 +1115,7 @@ pub fn record_with_stop(
     drop(tap);
     tap_port.store(std::ptr::null_mut(), Ordering::SeqCst);
     drop(sender);
+    stop.store(true, Ordering::SeqCst);
     let script_result = worker.join().map_err(|_| anyhow!("录制工作线程异常退出"))?;
     if tap_disabled.load(Ordering::SeqCst) {
         bail!("系统事件 Tap 被禁用，拒绝保存可能不完整的脚本");
