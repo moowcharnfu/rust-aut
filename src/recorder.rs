@@ -1141,16 +1141,17 @@ fn unsupported_target(target: &Target) -> bool {
 }
 
 fn is_secure_target(target: &Target) -> bool {
-    ax::has_secure_semantics(&[
+    ax::is_secure_field(ax::SecureFieldValues::new(
         target.role.as_str(),
         target.subrole.as_deref().unwrap_or_default(),
         target.role_description.as_deref().unwrap_or_default(),
-        target.description.as_deref().unwrap_or_default(),
-        target.placeholder.as_deref().unwrap_or_default(),
+        target.identifier.as_deref().unwrap_or_default(),
         target.title.as_deref().unwrap_or_default(),
-        target.help.as_deref().unwrap_or_default(),
+        target.placeholder.as_deref().unwrap_or_default(),
         target.dom_identifier.as_deref().unwrap_or_default(),
-    ])
+        target.help.as_deref().unwrap_or_default(),
+        target.description.as_deref().unwrap_or_default(),
+    ))
 }
 
 fn should_record_secret_target(

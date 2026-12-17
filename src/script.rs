@@ -319,9 +319,11 @@ impl Script {
                     }
                 }
                 Action::Key { key, modifiers } => {
-                    if key.is_empty() || key.len() > 32 {
+                    if key.len() > 32 {
                         bail!("步骤 {number} 的按键名无效");
                     }
+                    crate::key::parse_key(key)
+                        .with_context(|| format!("步骤 {number} 的按键名无效"))?;
                     validate_modifiers(modifiers).with_context(|| format!("步骤 {number}"))?;
                 }
                 Action::RawKey { modifiers, .. } => {

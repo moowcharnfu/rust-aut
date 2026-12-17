@@ -221,15 +221,17 @@ fn replay(
         path.display(),
         script.steps.len()
     );
-    let report = replayer::replay(
-        &script,
-        &replayer::ReplayOptions {
-            speed,
-            dry_run,
-            strict,
-            allow_coordinate_fallback,
-        },
-    )?;
+    let options = replayer::ReplayOptions {
+        speed,
+        dry_run,
+        strict,
+        allow_coordinate_fallback,
+    };
+    #[cfg(target_os = "macos")]
+    let report =
+        rust_aut::input_macos::run_with_main_queue(move || replayer::replay(&script, &options))?;
+    #[cfg(not(target_os = "macos"))]
+    let report = replayer::replay(&script, &options)?;
     println!(
         "完成: 执行 {} 步，通过 {}，失败 {}，耗时 {} ms",
         report.attempted, report.passed, report.failed, report.elapsed_ms

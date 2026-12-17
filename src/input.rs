@@ -17,7 +17,7 @@ pub fn ensure_supported() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
+pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWarpMouseCursorPosition(point: core_graphics::geometry::CGPoint);
@@ -32,13 +32,13 @@ pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
+pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
     unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }
         .map_err(|error| anyhow::anyhow!("设置光标位置失败: {error}"))
 }
 
 #[cfg(target_os = "linux")]
-pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
+pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
 

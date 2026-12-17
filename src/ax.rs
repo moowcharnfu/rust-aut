@@ -85,13 +85,92 @@ pub fn has_secure_semantics(values: &[&str]) -> bool {
             "passcode",
             "passphrase",
             "secret",
+            "pin",
+            "otp",
+            "one-time",
+            "one time",
+            "verification code",
+            "verify code",
+            "auth code",
+            "authentication code",
+            "security code",
+            "two-factor",
+            "two factor",
+            "2fa",
+            "passkey",
+            "token",
             "密码",
             "口令",
             "验证码",
+            "认证码",
+            "动态码",
+            "校验码",
+            "安全码",
+            "支付码",
+            "私钥",
         ]
         .iter()
         .any(|keyword| value.contains(keyword))
     })
+}
+
+/// 安全字段判据的唯一数据源：四处调用方共用同一份字段集合与关键词表，
+/// 避免出现“录制侧判非安全、回放侧判安全”的明文落盘组合。
+pub fn is_secure_field(values: SecureFieldValues<'_>) -> bool {
+    has_secure_semantics(&values.as_slice())
+}
+
+pub struct SecureFieldValues<'a> {
+    role: &'a str,
+    subrole: &'a str,
+    role_description: &'a str,
+    identifier: &'a str,
+    title: &'a str,
+    placeholder: &'a str,
+    dom_identifier: &'a str,
+    help: &'a str,
+    description: &'a str,
+}
+
+impl<'a> SecureFieldValues<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        role: &'a str,
+        subrole: &'a str,
+        role_description: &'a str,
+        identifier: &'a str,
+        title: &'a str,
+        placeholder: &'a str,
+        dom_identifier: &'a str,
+        help: &'a str,
+        description: &'a str,
+    ) -> Self {
+        Self {
+            role,
+            subrole,
+            role_description,
+            identifier,
+            title,
+            placeholder,
+            dom_identifier,
+            help,
+            description,
+        }
+    }
+
+    fn as_slice(&self) -> [&'a str; 9] {
+        [
+            self.role,
+            self.subrole,
+            self.role_description,
+            self.identifier,
+            self.title,
+            self.placeholder,
+            self.dom_identifier,
+            self.help,
+            self.description,
+        ]
+    }
 }
 
 pub fn system_wide() -> Result<AXElement> {
@@ -426,11 +505,17 @@ pub fn focused_element_info() -> Result<Option<(i32, ElementInfo, bool)>> {
     let element = focused_element()?;
     let pid = element.pid().context("读取焦点元素 PID 失败")?;
     let info = element_info_until(&element, Some(Instant::now() + Duration::from_secs(1)))?;
-    let secure = has_secure_semantics(&[
+    let secure = is_secure_field(SecureFieldValues::new(
         info.role.as_str(),
         info.subrole.as_deref().unwrap_or_default(),
         info.role_description.as_deref().unwrap_or_default(),
-    ]);
+        info.identifier.as_deref().unwrap_or_default(),
+        info.title.as_deref().unwrap_or_default(),
+        info.placeholder.as_deref().unwrap_or_default(),
+        info.dom_identifier.as_deref().unwrap_or_default(),
+        info.help.as_deref().unwrap_or_default(),
+        info.description.as_deref().unwrap_or_default(),
+    ));
     Ok(Some((pid, info, secure)))
 }
 
@@ -494,7 +579,7 @@ pub fn focused_element_status() -> Result<Option<(FocusIdentity, bool)>> {
             | "AXWebArea"
     );
     let secure = if inspect_input_semantics {
-        has_secure_semantics(&[
+        is_secure_field(SecureFieldValues::new(
             role.as_str(),
             subrole.as_deref().unwrap_or_default(),
             role_description.as_deref().unwrap_or_default(),
@@ -504,11 +589,51 @@ pub fn focused_element_status() -> Result<Option<(FocusIdentity, bool)>> {
             dom_identifier.as_deref().unwrap_or_default(),
             help.as_deref().unwrap_or_default(),
             description.as_deref().unwrap_or_default(),
-        ])
+        ))
     } else if known_non_input {
         false
     } else {
-        bail!("焦点角色不是可识别的输入控件，拒绝录制文本");
+        let identifier = try_string_attr(&element, IDENTIFIER)?.filter(|value| !value.is_empty());
+        check_ax_progress(deadline)?;
+        let title = try_string_attr(&element, TITLE)?.filter(|value| !value.is_empty());
+        check_ax_progress(deadline)?;
+        let placeholder = try_string_attr(&element, PLACEHOLDER)?.filter(|value| !value.is_empty());
+        check_ax_progress(deadline)?;
+        let dom_identifier =
+            try_string_attr(&element, DOM_IDENTIFIER)?.filter(|value| !value.is_empty());
+        check_ax_progress(deadline)?;
+        let help = try_string_attr(&element, HELP)?.filter(|value| !value.is_empty());
+        check_ax_progress(deadline)?;
+        let description = try_string_attr(&element, DESCRIPTION)?.filter(|value| !value.is_empty());
+        let secure = is_secure_field(SecureFieldValues::new(
+            role.as_str(),
+            subrole.as_deref().unwrap_or_default(),
+            role_description.as_deref().unwrap_or_default(),
+            identifier.as_deref().unwrap_or_default(),
+            title.as_deref().unwrap_or_default(),
+            placeholder.as_deref().unwrap_or_default(),
+            dom_identifier.as_deref().unwrap_or_default(),
+            help.as_deref().unwrap_or_default(),
+            description.as_deref().unwrap_or_default(),
+        ));
+        if !secure {
+            bail!("焦点角色不是可识别的输入控件，拒绝录制文本");
+        }
+        return Ok(Some((
+            FocusIdentity {
+                pid,
+                role,
+                subrole,
+                role_description,
+                identifier,
+                title,
+                placeholder,
+                dom_identifier,
+                help,
+                description,
+            },
+            true,
+        )));
     };
     Ok(Some((
         FocusIdentity {

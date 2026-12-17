@@ -4,14 +4,64 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Button, Direction, Key};
 use zeroize::Zeroizing;
 
 use crate::app;
 use crate::ax;
+use crate::key::parse_key;
 use crate::script::{Action, Modifier, MouseButton, Script, Step, Target, MAX_TOTAL_DELAY_MS};
 
+#[cfg(target_os = "macos")]
+use crate::input_macos::ReplayInput;
+#[cfg(not(target_os = "macos"))]
+use enigo::{Enigo, Keyboard, Mouse, Settings};
+
 const MAX_LOCATE_NODES: usize = 50_000;
+
+#[cfg(not(target_os = "macos"))]
+struct ReplayInput(std::cell::RefCell<Enigo>);
+
+#[cfg(not(target_os = "macos"))]
+impl ReplayInput {
+    fn new(_stop: Arc<AtomicBool>, _deadline: Instant) -> Result<Self> {
+        Ok(Self(std::cell::RefCell::new(
+            Enigo::new(&Settings::default()).context("初始化输入模拟失败；请检查辅助功能权限")?,
+        )))
+    }
+
+    fn key(&self, key: Key, direction: Direction) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .key(key, direction)
+            .map_err(|error| anyhow!("按键模拟失败: {error}"))
+    }
+
+    fn raw(&self, key_code: u16, direction: Direction) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .raw(key_code, direction)
+            .map_err(|error| anyhow!("原始按键模拟失败: {error}"))
+    }
+
+    fn text(&self, text: &str) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .text(text)
+            .map_err(|error| anyhow!("文本模拟失败: {error}"))
+    }
+
+    fn button(&self, button: Button, direction: Direction) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .button(button, direction)
+            .map_err(|error| anyhow!("鼠标按钮模拟失败: {error}"))
+    }
+
+    fn warp_cursor(&self, x: i32, y: i32) -> Result<()> {
+        crate::input::warp_cursor(x, y)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ReplayOptions {
@@ -166,10 +216,10 @@ pub fn replay_with_secrets(
     let replay_deadline = Instant::now() + Duration::from_millis(MAX_TOTAL_DELAY_MS);
 
     let started = Instant::now();
-    let mut enigo = if options.dry_run {
+    let enigo = if options.dry_run {
         None
     } else {
-        Some(Enigo::new(&Settings::default()).context("初始化输入模拟失败；请检查辅助功能权限")?)
+        Some(ReplayInput::new(Arc::clone(&stop), replay_deadline)?)
     };
     let mut report = ReplayReport {
         attempted: 0,
@@ -202,7 +252,7 @@ pub fn replay_with_secrets(
                 if options.dry_run {
                     dry_run_step(step, options, &stop, replay_deadline)
                 } else {
-                    let input = enigo.as_mut().expect("enigo exists outside dry run");
+                    let input = enigo.as_ref().expect("input exists outside dry run");
                     execute_step(
                         input,
                         step,
@@ -364,7 +414,7 @@ fn ensure_input_target(
 }
 
 fn execute_step(
-    enigo: &mut Enigo,
+    enigo: &ReplayInput,
     step: &Step,
     options: &ReplayOptions,
     stop_token: &Arc<AtomicBool>,
@@ -460,7 +510,7 @@ fn execute_step(
                 modifiers,
                 |input| {
                     check_replay_progress(stop, deadline)?;
-                    crate::input::warp_cursor(x, y)?;
+                    input.warp_cursor(x, y)?;
                     sleep_with_deadline(scaled_delay(50, options.speed), stop, deadline)?;
                     verify_cursor_and_target(x, y, &located.target, located.pid, stop, deadline)?;
                     for count in 0..*click_count {
@@ -521,7 +571,7 @@ fn execute_step(
             with_modifiers(
                 enigo,
                 modifiers,
-                |input| Ok(input.key(key, Direction::Click)?),
+                |input| input.key(key, Direction::Click),
                 stop,
                 deadline,
             )?;
@@ -541,7 +591,7 @@ fn execute_step(
                     } else {
                         *key_code
                     };
-                    Ok(input.raw(key_code, Direction::Click)?)
+                    input.raw(key_code, Direction::Click)
                 },
                 stop,
                 deadline,
@@ -570,7 +620,7 @@ fn execute_step(
 }
 
 fn input_text(
-    enigo: &mut Enigo,
+    enigo: &ReplayInput,
     text: &str,
     active_pid: Option<i32>,
     stop: &Arc<AtomicBool>,
@@ -596,7 +646,7 @@ fn input_text(
 }
 
 fn focus_target(
-    enigo: &mut Enigo,
+    enigo: &ReplayInput,
     target: &Target,
     options: &ReplayOptions,
     stop: &AtomicBool,
@@ -623,7 +673,7 @@ fn focus_target(
         deadline,
     )?;
     check_replay_progress(stop, deadline)?;
-    crate::input::warp_cursor(x, y)?;
+    enigo.warp_cursor(x, y)?;
     sleep_with_deadline(scaled_delay(50, options.speed), stop, deadline)?;
     verify_cursor_and_target(x, y, &located.target, located.pid, stop, deadline)?;
     enigo
@@ -682,7 +732,7 @@ fn secret_target_matches(
 }
 
 fn input_secret(
-    enigo: &mut Enigo,
+    enigo: &ReplayInput,
     text: &str,
     target: &Target,
     pid: i32,
@@ -905,17 +955,33 @@ fn validate_assert_attribute(attribute: &str) -> Result<()> {
 fn is_secure_element(element: &ax::Element) -> Result<bool> {
     let role = ax::try_string_attr(element, ax::ROLE)?.unwrap_or_default();
     Ok(role == "AXSecureTextField"
-        || ax::has_secure_semantics(&[
-            &role,
-            &ax::optional_string_attr(element, ax::SUBROLE).unwrap_or_default(),
-            &ax::optional_string_attr(element, "AXRoleDescription").unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::IDENTIFIER).unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::DESCRIPTION).unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::PLACEHOLDER).unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::TITLE).unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::HELP).unwrap_or_default(),
-            &ax::optional_string_attr(element, ax::DOM_IDENTIFIER).unwrap_or_default(),
-        ]))
+        || ax::is_secure_field(ax::SecureFieldValues::new(
+            role.as_str(),
+            ax::optional_string_attr(element, ax::SUBROLE)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, "AXRoleDescription")
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::IDENTIFIER)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::TITLE)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::PLACEHOLDER)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::DOM_IDENTIFIER)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::HELP)
+                .unwrap_or_default()
+                .as_str(),
+            ax::optional_string_attr(element, ax::DESCRIPTION)
+                .unwrap_or_default()
+                .as_str(),
+        )))
 }
 
 fn redact_assert_value(_attribute: &str, value: Option<&str>) -> String {
@@ -1079,49 +1145,6 @@ fn input_button(button: MouseButton) -> Button {
     }
 }
 
-fn parse_key(name: &str) -> Result<Key> {
-    let key = match name.to_ascii_lowercase().as_str() {
-        "return" | "enter" => Key::Return,
-        "tab" => Key::Tab,
-        "space" => Key::Space,
-        "escape" | "esc" => Key::Escape,
-        "backspace" => Key::Backspace,
-        "delete" => Key::Delete,
-        "left" | "leftarrow" => Key::LeftArrow,
-        "right" | "rightarrow" => Key::RightArrow,
-        "up" | "uparrow" => Key::UpArrow,
-        "down" | "downarrow" => Key::DownArrow,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-        "f1" => Key::F1,
-        "f2" => Key::F2,
-        "f3" => Key::F3,
-        "f4" => Key::F4,
-        "f5" => Key::F5,
-        "f6" => Key::F6,
-        "f7" => Key::F7,
-        "f8" => Key::F8,
-        "f9" => Key::F9,
-        "f10" => Key::F10,
-        "f11" => Key::F11,
-        "f12" => Key::F12,
-        _ => {
-            let mut chars = name.chars();
-            let character = chars.next().ok_or_else(|| anyhow!("按键名不能为空"))?;
-            if character.is_control() {
-                bail!("不支持的按键字符: U+{:04X}", character as u32);
-            }
-            if chars.next().is_some() {
-                bail!("不支持的按键: {name}");
-            }
-            Key::Unicode(character)
-        }
-    };
-    Ok(key)
-}
-
 fn modifier_key(modifier: Modifier) -> Key {
     match modifier {
         Modifier::Shift => Key::Shift,
@@ -1132,7 +1155,7 @@ fn modifier_key(modifier: Modifier) -> Key {
 }
 
 struct HeldModifiers<'a> {
-    enigo: &'a mut Enigo,
+    enigo: &'a ReplayInput,
     pressed: Vec<Modifier>,
 }
 
@@ -1158,9 +1181,9 @@ impl Drop for HeldModifiers<'_> {
 }
 
 fn with_modifiers(
-    enigo: &mut Enigo,
+    enigo: &ReplayInput,
     modifiers: &[Modifier],
-    action: impl FnOnce(&mut Enigo) -> Result<()>,
+    action: impl FnOnce(&ReplayInput) -> Result<()>,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<()> {
