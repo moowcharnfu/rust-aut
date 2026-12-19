@@ -1,0 +1,163 @@
+# 分辨率变化录制/回放兼容性验证（Windows 作业脚本）。
+# 由 .github/workflows/resolution-matrix.yml 调用，windows-latest runner。
+# 必备用例失败时以非零码退出；每条结果写入 GITHUB_STEP_SUMMARY 表格。
+
+$ErrorActionPreference = "Continue"
+$cli = "$PWD\target\release\rust-aut-cli.exe"
+$out = "$PWD\artifacts"
+New-Item -ItemType Directory -Force $out | Out-Null
+$table = "$out\table.md"
+Set-Content -Path $table -Value ""
+$flag = "$out\flag"
+Remove-Item $flag -ErrorAction SilentlyContinue
+
+function Add-Row($name, $result) { Add-Content -Path $table -Value "| $name | $result |" }
+function Fail-Flag { Add-Content -Path $flag -Value "fail" }
+
+# ---- 高危项证据：CLI 是否内嵌 PerMonitorV2 manifest（UTF-8 与 UTF-16LE 都查） ----
+$bin = [IO.File]::ReadAllBytes($cli)
+$ascii = [Text.Encoding]::ASCII.GetString($bin)
+$unicode = [Text.Encoding]::Unicode.GetString($bin)
+$found = ($ascii + $unicode).Contains("dpiAwareness") -and ($ascii + $unicode).Contains("PerMonitorV2")
+if ($found) {
+  Add-Row "rust-aut-cli.exe 内嵌 PerMonitorV2 manifest" "✅"
+} else {
+  Add-Row "rust-aut-cli.exe 内嵌 PerMonitorV2 manifest" "❌ 未找到（高 DPI 风险坐实）"
+  Fail-Flag
+}
+
+# ---- Win32 P/Invoke：光标点击 + 分辨率切换 ----
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Native {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+  public static void Click(int x, int y) {
+    SetCursorPos(x, y); System.Threading.Thread.Sleep(150);
+    mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(70);
+    mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+  }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr FindWindow(string cls, string title);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")]
+  public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int ChangeDisplaySettings(ref DEVMODE dm, int flags);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct DEVMODE {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    public int dmFields;
+    public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmDitherType;
+    public int dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+  }
+  public static int SetRes(int w, int h) {
+    DEVMODE dm = new DEVMODE();
+    dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+    if (!EnumDisplaySettings(null, -1, ref dm)) return -1;
+    dm.dmPelsWidth = w; dm.dmPelsHeight = h;
+    dm.dmFields = 0x80000 | 0x100000;
+    return ChangeDisplaySettings(ref dm, 0);
+  }
+}
+'@
+
+# ---- 目标应用：WinForms 窗口，按钮 + 文本框，位置尺寸可参数化 ----
+Add-Type -ReferencedAssemblies @('System.Windows.Forms','System.Drawing') -TypeDefinition @'
+using System; using System.Windows.Forms;
+public class TargetApp {
+  [STAThread]
+  static void Main(string[] a) {
+    int L = a.Length > 0 ? int.Parse(a[0]) : 100;
+    int T = a.Length > 1 ? int.Parse(a[1]) : 100;
+    int W = a.Length > 2 ? int.Parse(a[2]) : 460;
+    int H = a.Length > 3 ? int.Parse(a[3]) : 340;
+    var f = new Form { Text = "AutoTarget", Left = L, Top = T, Width = W, Height = H,
+                       StartPosition = FormStartPosition.Manual };
+    var b = new Button { Text = "OK", Left = 40, Top = 230, Width = 110, Height = 42 };
+    var t = new TextBox { Left = 40, Top = 30, Width = 300 };
+    b.Click += (s, e) => { f.Text = "AutoTarget-Clicked"; };
+    f.Controls.Add(b); f.Controls.Add(t);
+    Application.Run(f);
+  }
+}
+'@ -OutputAssembly "$PWD\AutoTarget.exe" -OutputType WindowsApplication
+
+function Start-Target([int]$l, [int]$t, [int]$w, [int]$h) {
+  Start-Process "$PWD\AutoTarget.exe" -ArgumentList "$l", "$t", "$w", "$h"
+  Start-Sleep -Seconds 2
+  $hwnd = [Native]::FindWindow($null, "AutoTarget")
+  if ($hwnd -eq [IntPtr]::Zero) { return $null }
+  $r = New-Object "Native+RECT"
+  [void][Native]::GetWindowRect($hwnd, [ref]$r)
+  # 标题栏按约 30px 估算，返回窗口内按钮 / 文本框的屏幕坐标
+  @{ Hwnd = $hwnd; Rect = $r;
+     BtnX = $r.L + 95; BtnY = $r.T + 30 + 251;
+     TxtX = $r.L + 150; TxtY = $r.T + 30 + 40 }
+}
+
+# ---- 基准录制（1000x800 目标窗口） ----
+$win = Start-Target 100 100 460 340
+if (-not $win) { Add-Row "启动 AutoTarget" "❌ 未找到窗口"; Fail-Flag; throw "target window missing" }
+
+$rec = Start-Process -FilePath $cli `
+  -ArgumentList "record", "-o", "$out\win-base.json", "--name", "ci", "--max-seconds", "10" `
+  -PassThru -RedirectStandardOutput "$out\record.out.log" -RedirectStandardError "$out\record.err.log"
+Start-Sleep -Seconds 3
+[Native]::Click($win.BtnX, $win.BtnY)
+Start-Sleep -Seconds 1
+[Native]::Click($win.TxtX, $win.TxtY)
+try { Wait-Process -Id $rec.Id -Timeout 40 -ErrorAction SilentlyContinue } catch {}
+if (-not $rec.HasExited) {
+  Stop-Process -Id $rec.Id -Force
+  Add-Row "record 基准录制" "❌ 超时未退出"; Fail-Flag
+} elseif ($rec.ExitCode -eq 0) {
+  Add-Row "record 基准录制" "✅ PASS"
+} else {
+  Add-Row "record 基准录制" "❌ FAIL exit=$($rec.ExitCode)"; Fail-Flag
+}
+
+if (Test-Path "$out\win-base.json") {
+  $j = Get-Content "$out\win-base.json" -Raw | ConvertFrom-Json
+  $clicks = @($j.steps | Where-Object { $_.action.type -eq "click" })
+  if ($clicks.Count -gt 0 -and $clicks[0].action.target.windowFrame) {
+    Add-Row "windowFrame 已记录" "✅"
+  } else {
+    Add-Row "windowFrame 已记录" "❌ 缺失（比例映射无法生效）"; Fail-Flag
+  }
+}
+
+function Run-Replay($mode, $extra) {
+  & $cli replay "$out\win-base.json" @extra >"$out\replay-$mode.log" 2>&1
+  if ($LASTEXITCODE -eq 0) { Add-Row "replay-$mode" "✅ PASS" }
+  else { Add-Row "replay-$mode" "❌ FAIL exit=$LASTEXITCODE"; Fail-Flag }
+}
+
+# ---- 对照组：原分辨率原窗口回放 ----
+Run-Replay "dryrun-base" @("--dry-run")
+Run-Replay "real-base" @()
+
+# ---- 实验组：切换分辨率 + 缩小窗口 ----
+$rc = [Native]::SetRes(800, 600)
+if ($rc -eq 0) { Add-Row "分辨率切换 800x600" "✅ ChangeDisplaySettings 成功" }
+else { Add-Row "分辨率切换 800x600" "⚠️ rc=$rc，退化为窗口缩放路径" }
+
+Get-Process AutoTarget -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 1
+$win = Start-Target 40 40 300 260
+if (-not $win) { Add-Row "重启 AutoTarget（小窗口）" "❌ 未找到窗口"; Fail-Flag; throw "target window missing after resize" }
+
+Run-Replay "dryrun-resized" @("--dry-run")
+Run-Replay "real-resized" @()
+Run-Replay "fallback-resized" @("--allow-coordinate-fallback")
+
+"## Windows 结果`n`n| 用例 | 结果 |`n|---|---|" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+Get-Content $table | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+if (Test-Path $flag) { throw "Windows 矩阵存在失败用例" }
+exit 0
