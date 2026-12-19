@@ -80,13 +80,20 @@ jobs:
             gnome-calculator >"$OUT/calculator.log" 2>&1 &
             CALC_PID=$!
             WIN=""
-            for _ in $(seq 1 60); do
-              WIN=$(xdotool search --onlyvisible --class gnome-calculator 2>/dev/null | head -n1)
+            # 注意：gnome-calculator 的 WM_CLASS 是 "Gnome-calculator"（大写 G），
+            # xdotool --class 匹配区分大小写，因此按窗口标题查找
+            for _ in $(seq 1 90); do
+              WIN=$(xdotool search --onlyvisible --name '^Calculator$' 2>/dev/null | head -n1)
               [ -n "$WIN" ] && break
               sleep 0.5
             done
             if [ -z "$WIN" ]; then
-              echo "| 启动 Calculator | ❌ 未找到窗口 |" >>"$TABLE"; echo fail >>"$FLAG"; return 1
+              echo "| 启动 Calculator | ❌ 未找到窗口 |" >>"$TABLE"; echo fail >>"$FLAG"
+              echo "诊断: 可见窗口列表:" >&2
+              xdotool search --onlyvisible getwindowname %@ 2>/dev/null || \
+                xdotool search --onlyvisible --name '' getwindowname %@ 2>/dev/null || true
+              cat "$OUT/calculator.log" >&2 || true
+              return 1
             fi
             sleep 1
           }
