@@ -154,6 +154,20 @@ function Start-Target([int]$l, [int]$t, [int]$w, [int]$h) {
     [WinEnum]::Dump()
   }
   if ($hwnd -eq [IntPtr]::Zero) { return $null }
+  # CI 桌面上托管 agent 的 WindowsTerminal 可能覆盖目标窗口，强制把目标带到前台，
+  # 否则录制会命中覆盖层并记下错误的 launch 目标
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Foreground {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int h2, uint flags);
+}
+'@ -ErrorAction SilentlyContinue
+  [void][Foreground]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)  # TOPMOST|NOMOVE|NOSIZE -> 先置顶
+  [void][Foreground]::SetWindowPos($hwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)  # NOTOPMOST 取消置顶但保持最高
+  [void][Foreground]::SetForegroundWindow($hwnd)
+  Start-Sleep -Milliseconds 500
   $r = New-Object "Native+RECT"
   [void][Native]::GetWindowRect($hwnd, [ref]$r)
   # 标题栏按约 30px 估算，返回窗口内按钮 / 文本框的屏幕坐标
