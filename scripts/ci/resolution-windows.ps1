@@ -1,4 +1,4 @@
-# 分辨率变化录制/回放兼容性验证（Windows 作业脚本）。
+﻿# 分辨率变化录制/回放兼容性验证（Windows 作业脚本）。
 # 由 .github/workflows/resolution-matrix.yml 调用，windows-latest runner。
 # 必备用例失败时以非零码退出；每条结果写入 GITHUB_STEP_SUMMARY 表格。
 
