@@ -91,8 +91,42 @@ public class TargetApp {
 
 function Start-Target([int]$l, [int]$t, [int]$w, [int]$h) {
   Start-Process "$PWD\AutoTarget.exe" -ArgumentList "$l", "$t", "$w", "$h"
-  Start-Sleep -Seconds 2
-  $hwnd = [Native]::FindWindow($null, "AutoTarget")
+  # GUI 冷启动 + Defender 扫描新 exe 可能超过 2 秒，轮询最长 30 秒
+  $hwnd = [IntPtr]::Zero
+  for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 500
+    $hwnd = [Native]::FindWindow($null, "AutoTarget")
+    if ($hwnd -ne [IntPtr]::Zero) { break }
+  }
+  if ($hwnd -eq [IntPtr]::Zero) {
+    # 诊断信息：进程是否还活着 + 当前所有可见顶层窗口标题
+    $alive = Get-Process AutoTarget -ErrorAction SilentlyContinue
+    Write-Host "诊断: AutoTarget 进程存在=$([bool]$alive)"
+    $sig = @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class WinEnum {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  public static void Dump() {
+    EnumWindows((h, l) => {
+      if (IsWindowVisible(h)) {
+        var sb = new StringBuilder(256);
+        GetWindowText(h, sb, 256);
+        if (sb.Length > 0) Console.WriteLine("  窗口: " + sb);
+      }
+      return true;
+    }, IntPtr.Zero);
+  }
+}
+'@
+    Add-Type -TypeDefinition $sig
+    Write-Host "诊断: 当前可见顶层窗口:"
+    [WinEnum]::Dump()
+  }
   if ($hwnd -eq [IntPtr]::Zero) { return $null }
   $r = New-Object "Native+RECT"
   [void][Native]::GetWindowRect($hwnd, [ref]$r)
