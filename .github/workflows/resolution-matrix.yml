@@ -80,11 +80,20 @@ jobs:
             }
             eval "$(dbus-launch --sh-syntax)"
             export NO_AT_BRIDGE=0
+            # GTK 应用需要 atk-bridge 模块才会向 AT-SPI 注册；XDG_RUNTIME_DIR 是
+            # at-spi bus 在 Wayland/X11 会话下的定位前提
+            export GTK_MODULES=atk-bridge
+            export XDG_RUNTIME_DIR="/tmp/xdg-$2"
+            mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+            /usr/libexec/at-spi-bus-launcher --launch-immediately >>"$OUT/atspi-$2.log" 2>&1 &
+            ATSPI_PID=$!
+            sleep 1
           }
 
           stop_session() {
             [ -n "${CALC_PID:-}" ] && kill "$CALC_PID" 2>/dev/null
             [ -n "${DBUS_SESSION_BUS_PID:-}" ] && kill "$DBUS_SESSION_BUS_PID" 2>/dev/null
+            [ -n "${ATSPI_PID:-}" ] && kill "$ATSPI_PID" 2>/dev/null
             [ -n "${XVFB_PID:-}" ] && kill "$XVFB_PID" 2>/dev/null
             sleep 1
           }
