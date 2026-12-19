@@ -190,8 +190,10 @@ Start-Sleep -Seconds 3
 [Native]::Click($win.BtnX, $win.BtnY)
 Start-Sleep -Seconds 1
 [Native]::Click($win.TxtX, $win.TxtY)
-# 注意：必须用进程对象的 WaitForExit() 方法，cmdlet Wait-Process 不会填充 ExitCode
-try { $rec.WaitForExit(40000) | Out-Null } catch {}
+# 注意：必须用进程对象的 WaitForExit() 方法，cmdlet Wait-Process 不会填充 ExitCode；
+# 带超时的 WaitForExit(ms) 返回 true 后须再调一次无参 WaitForExit() 刷新退出码与异步输出，
+# 否则 $rec.ExitCode 可能为 $null（表现为 "FAIL exit=" 空值误报）
+try { if ($rec.WaitForExit(40000)) { $rec.WaitForExit() | Out-Null } } catch {}
 if (-not $rec.HasExited) {
   Stop-Process -Id $rec.Id -Force
   Add-Row "record 基准录制" "❌ 超时未退出"; Fail-Flag

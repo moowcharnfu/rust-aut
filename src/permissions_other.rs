@@ -4,11 +4,17 @@ pub fn ax_trusted() -> bool {
     crate::ax::system_wide().is_ok()
 }
 
+pub fn ax_trusted_error() -> Option<anyhow::Error> {
+    crate::ax::system_wide().err()
+}
+
 pub fn ensure_ax_trusted() -> Result<()> {
-    if ax_trusted() {
-        return Ok(());
+    if let Some(error) = ax_trusted_error() {
+        bail!(
+            "当前桌面会话无法访问 UI Automation/AT-SPI，请检查交互桌面、权限和系统服务（底层错误：{error:#}）"
+        );
     }
-    bail!("当前桌面会话无法访问 UI Automation/AT-SPI，请检查交互桌面、权限和系统服务")
+    Ok(())
 }
 
 pub fn keyboard_tap_available() -> bool {
@@ -27,13 +33,17 @@ pub fn ensure_recording_permissions() -> Result<()> {
 pub fn request_input_permission() {}
 
 pub fn doctor() -> Result<()> {
-    let trusted = ax_trusted();
+    let ax_error = ax_trusted_error();
+    let trusted = ax_error.is_none();
     let keyboard = keyboard_tap_available();
     let mouse = mouse_tap_available();
     println!(
         "辅助功能 (Accessibility): {}",
         if trusted { "可用" } else { "不可用" }
     );
+    if let Some(error) = &ax_error {
+        println!("辅助功能不可用原因: {error:#}");
+    }
     println!("键盘输入监听: {}", if keyboard { "可用" } else { "不可用" });
     println!("鼠标输入监听: {}", if mouse { "可用" } else { "不可用" });
     match crate::app::running_apps() {

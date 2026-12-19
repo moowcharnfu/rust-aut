@@ -7,7 +7,10 @@ use std::time::Duration;
 use anyhow::Result;
 use atspi::connection::P2P;
 use atspi::proxy::{accessible::AccessibleProxy, proxy_ext::ProxyExt};
-use atspi::{AccessibilityConnection, CoordType, ObjectRefOwned, Role, State};
+use atspi::zbus::fdo::DBusProxy;
+use atspi::zbus::names::BusName;
+use atspi::zbus::zvariant::ObjectPath;
+use atspi::{AccessibilityConnection, CoordType, ObjectRef, ObjectRefOwned, Role, State};
 use tokio::runtime::Runtime;
 
 #[derive(Clone, Debug)]
@@ -84,6 +87,10 @@ pub struct AXSize {
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// registry 根节点的固定对象路径（org.a11y.atspi.Registry 的 root accessible）。
+const REGISTRY_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+
 thread_local! {
     static CONNECTION: RefCell<Option<AccessibilityConnection>> = const { RefCell::new(None) };
 }
@@ -415,9 +422,20 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
 impl AXElement {
     pub fn system_wide() -> Result<Self, AXError> {
         with_connection(|connection| async move {
-            let root = connection.root_accessible_on_registry().await?;
+            // registry 根节点的 destination 是 WellKnown 名（org.a11y.atspi.Registry），
+            // 而 ObjectRefOwned 要求 UniqueName（:1.x）；try_from(proxy) 在此必然报
+            // "Expected UniqueName"，须先经 DBus 查询 registry 的当前 owner 再构造。
+            let dbus = DBusProxy::new(connection.connection()).await?;
+            let registry_name = BusName::try_from("org.a11y.atspi.Registry")
+                .map_err(|error| AXError::Failed(error.to_string()))?;
+            let owner = dbus
+                .get_name_owner(registry_name)
+                .await
+                .map_err(|error| AXError::Failed(error.to_string()))?;
+            let path = ObjectPath::try_from(REGISTRY_ROOT_PATH)
+                .map_err(|error| AXError::Failed(error.to_string()))?;
             Ok(Self {
-                object: ObjectRefOwned::try_from(root)?,
+                object: ObjectRef::new_owned(owner, path),
                 pid: 0,
             })
         })
