@@ -26,6 +26,41 @@ if ($found) {
   Fail-Flag
 }
 
+# ---- Win32 P/Invoke：窗口枚举（诊断 + FindWindow 兜底查找） ----
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class WinEnum {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  public static IntPtr FindByTitle(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      if (IsWindowVisible(h)) {
+        var sb = new StringBuilder(256);
+        GetWindowText(h, sb, 256);
+        if (sb.ToString() == title) { found = h; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static void Dump() {
+    EnumWindows((h, l) => {
+      if (IsWindowVisible(h)) {
+        var sb = new StringBuilder(256);
+        GetWindowText(h, sb, 256);
+        if (sb.Length > 0) Console.WriteLine("  窗口: " + sb);
+      }
+      return true;
+    }, IntPtr.Zero);
+  }
+}
+'@
+
 # ---- Win32 P/Invoke：光标点击 + 分辨率切换 ----
 Add-Type -TypeDefinition @'
 using System;
@@ -84,6 +119,8 @@ public class TargetApp {
     var t = new TextBox { Left = 40, Top = 30, Width = 300 };
     b.Click += (s, e) => { f.Text = "AutoTarget-Clicked"; };
     f.Controls.Add(b); f.Controls.Add(t);
+    f.Show(); Application.DoEvents();
+    Console.Error.WriteLine("AutoTarget ready");
     Application.Run(f);
   }
 }
@@ -91,39 +128,25 @@ public class TargetApp {
 
 function Start-Target([int]$l, [int]$t, [int]$w, [int]$h) {
   Start-Process "$PWD\AutoTarget.exe" -ArgumentList "$l", "$t", "$w", "$h"
-  # GUI 冷启动 + Defender 扫描新 exe 可能超过 2 秒，轮询最长 30 秒
+  # GUI 冷启动 + Defender 扫描新 exe 实测超过 30 秒，轮询最长 90 秒
   $hwnd = [IntPtr]::Zero
-  for ($i = 0; $i -lt 60; $i++) {
+  for ($i = 0; $i -lt 180; $i++) {
     Start-Sleep -Milliseconds 500
     $hwnd = [Native]::FindWindow($null, "AutoTarget")
     if ($hwnd -ne [IntPtr]::Zero) { break }
   }
   if ($hwnd -eq [IntPtr]::Zero) {
+    # 兜底：FindWindow 等不到时用 EnumWindows 按标题精确匹配再试一轮
+    for ($i = 0; $i -lt 30; $i++) {
+      Start-Sleep -Milliseconds 500
+      $hwnd = [WinEnum]::FindByTitle("AutoTarget")
+      if ($hwnd -ne [IntPtr]::Zero) { break }
+    }
+  }
+  if ($hwnd -eq [IntPtr]::Zero) {
     # 诊断信息：进程是否还活着 + 当前所有可见顶层窗口标题
     $alive = Get-Process AutoTarget -ErrorAction SilentlyContinue
     Write-Host "诊断: AutoTarget 进程存在=$([bool]$alive)"
-    $sig = @'
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-public static class WinEnum {
-  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
-  public static void Dump() {
-    EnumWindows((h, l) => {
-      if (IsWindowVisible(h)) {
-        var sb = new StringBuilder(256);
-        GetWindowText(h, sb, 256);
-        if (sb.Length > 0) Console.WriteLine("  窗口: " + sb);
-      }
-      return true;
-    }, IntPtr.Zero);
-  }
-}
-'@
-    Add-Type -TypeDefinition $sig
     Write-Host "诊断: 当前可见顶层窗口:"
     [WinEnum]::Dump()
   }
