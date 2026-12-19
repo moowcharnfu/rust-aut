@@ -730,29 +730,21 @@ impl AXElement {
             let object = object.clone();
             async move {
                 let node = accessible(&connection, &object).await?;
-                let mut actions = Vec::new();
-                // gnome-calculator 41.1 的 atk-bridge 处理 GetActions 批量调用会直接
-                // 崩溃（2026-12-20 CI 实测 Aborted core dumped，本地复现为 NoReply
-                // 挂死），而 GetNActions 与逐个 GetName 均安全（同环境对照实验确认）。
-                // 因此禁止使用 get_actions()，改为 n_actions + 逐个 get_name 读取。
-                if let Ok(proxies) = node.proxies().await {
-                    if let Ok(action) = proxies.action().await {
-                        let count = action.n_actions().await.unwrap_or(0);
-                        for index in 0..count {
-                            let name = match action.get_name(index).await {
-                                Ok(name) => name,
-                                Err(_) => break,
-                            };
-                            if name.to_ascii_lowercase().contains("click")
-                                || name.to_ascii_lowercase().contains("press")
-                            {
-                                actions.push("AXPress".to_owned());
-                                break;
-                            }
-                        }
-                    }
+                let role = node.get_role().await?;
+                // atk-bridge 2.44（jammy 实测）只在应用 root 实现标准 Properties 接口，
+                // 子对象上任何 Properties.Get/GetAll 都会让应用直接崩溃（2026-12-20 本机
+                // GetAll(Action) 实验复现 Aborted core dumped；CI 两批失败同源）。
+                // GetActions 批量调用同样是崩溃源（第一批 CI 实测）。按钮的 action 信息
+                // 在 2.44 上只有 Cache 异步缓存一条安全途径，时序不可靠。
+                // 因此对可点击 role 直接按 AT-SPI 默认动作惯例（index 0 = click）返回
+                // AXPress，零额外 D-Bus 调用；DoAction 是 atk-adaptor 实现的自有 method
+                // （非 Properties 路径），CI 实测安全。其他 role 返回空，回放走坐标点击。
+                let clickable = matches!(role, Role::Button | Role::ToggleButton);
+                if clickable {
+                    Ok(vec!["AXPress".to_owned()])
+                } else {
+                    Ok(Vec::new())
                 }
-                Ok(actions)
             }
         })
     }
