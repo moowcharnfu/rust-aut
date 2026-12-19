@@ -55,8 +55,11 @@ jobs:
             local rc=0
             "$@" >"$OUT/$name.log" 2>&1 || rc=$?
             if [ "$rc" -eq 0 ]; then
+              echo "用例: $name => ✅ PASS"
               echo "| $name | ✅ PASS |" >>"$TABLE"
             else
+              echo "用例: $name => ❌ FAIL exit=$rc"
+              tail -n 15 "$OUT/$name.log" 2>/dev/null | sed 's/^/  /'
               echo "| $name | ❌ FAIL exit=$rc |" >>"$TABLE"; echo fail >>"$FLAG"
             fi
           }
@@ -128,8 +131,11 @@ jobs:
 
           check_record() { # $1=脚本路径 $2=录制退出码
             if [ "$2" -eq 0 ]; then
+              echo "用例: record 基准录制 => ✅ PASS"
               echo "| record 基准录制 | ✅ PASS |" >>"$TABLE"
             else
+              echo "用例: record 基准录制 => ❌ FAIL exit=$2"
+              tail -n 15 "$OUT/record.log" 2>/dev/null | sed 's/^/  /'
               echo "| record 基准录制 | ❌ FAIL exit=$2 |" >>"$TABLE"; echo fail >>"$FLAG"
             fi
             check_frame "$1"
