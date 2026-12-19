@@ -41,7 +41,9 @@ jobs:
 
       - name: 录制/回放矩阵
         run: |
-          set -uo pipefail
+          # 不用 set -u：函数体内未绑定变量会让整个脚本静默 exit 1（本地已复现），
+          # 且 GitHub Actions 的 bash -e 已提供失败即退；错误处理走显式检查
+          set -o pipefail
           CLI="$PWD/target/release/rust-aut-cli"
           OUT="$PWD/artifacts"; mkdir -p "$OUT"
           TABLE=$(mktemp); FLAG=$(mktemp)
@@ -236,7 +238,8 @@ jobs:
       - name: 录制/回放矩阵
         if: steps.doctor.outputs.available == 'true'
         run: |
-          set -uo pipefail
+          # 同 Linux：set -u 会让未绑定变量静默杀死脚本，不用
+          set -o pipefail
           CLI="$PWD/target/release/rust-aut-cli"
           OUT="$PWD/artifacts"
           TABLE=$(mktemp); FLAG=$(mktemp)
