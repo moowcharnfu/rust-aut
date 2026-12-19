@@ -233,6 +233,8 @@ if (Test-Path "$out\win-base.json") {
   # 诊断：录制写入 target 的窗口标题与坐标，用于核对 window_title 硬过滤失配假设
   $firstTarget = ($clicks | Select-Object -First 1).action.target
   Write-Host "诊断: 首个 click target windowTitle=$($firstTarget.windowTitle) point=$($firstTarget.point -join ',')"
+  # 诊断：录制 target 完整字段（role/title/identifier/windowFrame/path），定位 AX 主路径失配的具体条件
+  Write-Host "诊断: 录制 target 全文 = $($firstTarget | ConvertTo-Json -Depth 8 -Compress)"
 } else {
   Add-Row "win-base.json 已生成" "❌ 不存在（录制失败，跳过所有回放用例）"; Fail-Flag
   exit 1
@@ -265,6 +267,32 @@ $win = Start-Target 40 40 400 320
 if (-not $win) { Add-Row "重启 AutoTarget（小窗口）" "❌ 未找到窗口"; Fail-Flag; throw "target window missing after resize" }
 # WinForms 窗口刚显示时 UIA 树可能尚未构建完成，等 2 秒再回放
 Start-Sleep -Seconds 2
+
+# 诊断（独立观测，不依赖 rust-aut）：用 UIA 直接 dump 小窗口的控件树，
+# 对照录制 path 判断 AX 主路径失配发生在哪一层（树缺 / 标题失配 / path 对齐失败）
+Add-Type -ReferencedAssemblies @('UIAutomationClient','UIAutomationTypes','System.Windows.Forms','System.Drawing') -TypeDefinition @'
+using System; using System.Windows.Automation;
+public static class UiaDump {
+  public static void Dump(IntPtr hwnd) {
+    var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+    if (root == null) { Console.WriteLine("UIA: FromHandle 返回 null"); return; }
+    Console.WriteLine("UIA 根: " + root.Current.ControlType.ProgrammaticName + " name=[" + root.Current.Name + "] rect=" + root.Current.BoundingRectangle);
+    Walk(root, 0);
+  }
+  static void Walk(System.Windows.Automation.AutomationElement e, int depth) {
+    if (depth > 6) return;
+    var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+    var child = walker.GetFirstChild(e);
+    while (child != null) {
+      var c = child.Current;
+      Console.WriteLine(new string(' ', depth * 2) + c.ControlType.ProgrammaticName + " name=[" + c.Name + "] automationId=[" + c.AutomationId + "] rect=" + c.BoundingRectangle + " enabled=" + c.IsEnabled);
+      Walk(child, depth + 1);
+      child = walker.GetNextSibling(child);
+    }
+  }
+}
+'@ -ErrorAction SilentlyContinue
+try { [UiaDump]::Dump($win.Hwnd) } catch { Write-Host "诊断: UIA dump 失败: $_" }
 
 Run-Replay "dryrun-resized" @("--dry-run")
 Run-Replay "real-resized" @()
