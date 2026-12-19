@@ -173,7 +173,8 @@ Start-Sleep -Seconds 3
 [Native]::Click($win.BtnX, $win.BtnY)
 Start-Sleep -Seconds 1
 [Native]::Click($win.TxtX, $win.TxtY)
-try { Wait-Process -Id $rec.Id -Timeout 40 -ErrorAction SilentlyContinue } catch {}
+# 注意：必须用进程对象的 WaitForExit() 方法，cmdlet Wait-Process 不会填充 ExitCode
+try { $rec.WaitForExit(40000) | Out-Null } catch {}
 if (-not $rec.HasExited) {
   Stop-Process -Id $rec.Id -Force
   Add-Row "record 基准录制" "❌ 超时未退出"; Fail-Flag
@@ -181,6 +182,8 @@ if (-not $rec.HasExited) {
   Add-Row "record 基准录制" "✅ PASS"
 } else {
   Add-Row "record 基准录制" "❌ FAIL exit=$($rec.ExitCode)"; Fail-Flag
+  Write-Host "--- record stderr 尾部 ---"
+  Get-Content "$out\record.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
 }
 
 if (Test-Path "$out\win-base.json") {
@@ -191,6 +194,9 @@ if (Test-Path "$out\win-base.json") {
   } else {
     Add-Row "windowFrame 已记录" "❌ 缺失（比例映射无法生效）"; Fail-Flag
   }
+} else {
+  Add-Row "win-base.json 已生成" "❌ 不存在（录制失败，跳过所有回放用例）"; Fail-Flag
+  exit 1
 }
 
 function Run-Replay($mode, $extra) {
