@@ -164,8 +164,10 @@ public static class Foreground {
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int h2, uint flags);
 }
 '@ -ErrorAction SilentlyContinue
-  [void][Foreground]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)  # TOPMOST|NOMOVE|NOSIZE -> 先置顶
-  [void][Foreground]::SetWindowPos($hwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)  # NOTOPMOST 取消置顶但保持最高
+  # 保持 TOPMOST（不取消）：SetForegroundWindow 受前台锁限制可能失败，
+  # 只有 TOPMOST 能保证目标永远盖过全屏的 WindowsTerminal
+  $topmost = [Foreground]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)
+  Write-Host "诊断: SetWindowPos TOPMOST 结果=$topmost"
   [void][Foreground]::SetForegroundWindow($hwnd)
   Start-Sleep -Milliseconds 500
   $r = New-Object "Native+RECT"
@@ -202,6 +204,14 @@ if (-not $rec.HasExited) {
 
 if (Test-Path "$out\win-base.json") {
   $j = Get-Content "$out\win-base.json" -Raw | ConvertFrom-Json
+  # 录制目标必须是 AutoTarget；命中别的窗口（如覆盖层的 WindowsTerminal）说明置顶失败
+  $launchApp = ($j.steps | Where-Object { $_.action.type -eq "launch" } | Select-Object -First 1).action.app.name
+  Write-Host "诊断: 录制的 launch 目标 = $launchApp"
+  if ($launchApp -ne "AutoTarget") {
+    Add-Row "录制目标校验" "❌ 目标是 $launchApp 而非 AutoTarget（窗口被覆盖，置顶失败）"; Fail-Flag
+  } else {
+    Add-Row "录制目标校验" "✅ AutoTarget"
+  }
   $clicks = @($j.steps | Where-Object { $_.action.type -eq "click" })
   if ($clicks.Count -gt 0 -and $clicks[0].action.target.windowFrame) {
     Add-Row "windowFrame 已记录" "✅"
