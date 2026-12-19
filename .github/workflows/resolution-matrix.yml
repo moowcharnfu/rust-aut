@@ -88,6 +88,13 @@ jobs:
             /usr/libexec/at-spi-bus-launcher --launch-immediately >>"$OUT/atspi-$2.log" 2>&1 &
             ATSPI_PID=$!
             sleep 1
+            # a11y 连通性自检：GetAddress 失败则提前暴露 bus 配置问题并打诊断
+            GETADDR=$(dbus-send --session --print-reply --dest=org.a11y.Bus \
+              /org/a11y/bus org.a11y.Bus.GetAddress 2>&1)
+            case "$GETADDR" in
+              *unix:*) echo "AT-SPI bus OK: $(echo "$GETADDR" | grep -o 'unix:path=[^,]*')";;
+              *) echo "AT-SPI bus 自检失败:" >&2; echo "$GETADDR" >&2; cat "$OUT/atspi-$2.log" >&2 || true;;
+            esac
           }
 
           stop_session() {
