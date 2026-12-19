@@ -731,20 +731,23 @@ impl AXElement {
             async move {
                 let node = accessible(&connection, &object).await?;
                 let mut actions = Vec::new();
-                // GetActions 失败静默降级为空列表，与下方 proxies()/action() 的处理一致。
-                // gnome-calculator 41.1 的 atk-bridge 对 GetActions 直接崩溃（2026-12-20
-                // CI Linux 矩阵全挂的根因），此处不可让该错误沿 ? 上抛导致 inspect/
-                // record/replay 整链失败；空列表只影响 AXPress 优化，回放退回坐标点击。
+                // gnome-calculator 41.1 的 atk-bridge 处理 GetActions 批量调用会直接
+                // 崩溃（2026-12-20 CI 实测 Aborted core dumped，本地复现为 NoReply
+                // 挂死），而 GetNActions 与逐个 GetName 均安全（同环境对照实验确认）。
+                // 因此禁止使用 get_actions()，改为 n_actions + 逐个 get_name 读取。
                 if let Ok(proxies) = node.proxies().await {
                     if let Ok(action) = proxies.action().await {
-                        if let Ok(entries) = action.get_actions().await {
-                            for action in entries {
-                                if action.name.to_ascii_lowercase().contains("click")
-                                    || action.name.to_ascii_lowercase().contains("press")
-                                {
-                                    actions.push("AXPress".to_owned());
-                                    break;
-                                }
+                        let count = action.n_actions().await.unwrap_or(0);
+                        for index in 0..count {
+                            let name = match action.get_name(index).await {
+                                Ok(name) => name,
+                                Err(_) => break,
+                            };
+                            if name.to_ascii_lowercase().contains("click")
+                                || name.to_ascii_lowercase().contains("press")
+                            {
+                                actions.push("AXPress".to_owned());
+                                break;
                             }
                         }
                     }
