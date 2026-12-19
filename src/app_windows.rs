@@ -123,14 +123,13 @@ pub enum LaunchTarget {
 }
 
 fn encode_argument(value: &str) -> Result<Vec<u16>> {
-    let encoded = std::ffi::OsStr::new(value)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    if encoded.iter().any(|character| *character == 0) {
+    // 先检查原始入参是否内嵌 NUL（防 Windows API 参数注入），再追加终止符；
+    // 若先追加再检查，终止符本身会命中检查，任何输入都必然失败
+    let wide: Vec<u16> = std::ffi::OsStr::new(value).encode_wide().collect();
+    if wide.iter().any(|character| *character == 0) {
         bail!("启动应用参数包含空字符");
     }
-    Ok(encoded)
+    Ok(wide.into_iter().chain(std::iter::once(0)).collect())
 }
 
 pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
@@ -355,4 +354,21 @@ pub fn open_privacy_pane(kind: &str) -> Result<()> {
         Instant::now() + Duration::from_secs(5),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_argument_appends_single_terminator_without_rejecting_normal_input() {
+        let encoded = encode_argument("notepad.exe").expect("普通参数不应被拒绝");
+        assert_eq!(*encoded.last().expect("必须以 NUL 终止"), 0);
+        assert_eq!(encoded.iter().filter(|c| **c == 0).count(), 1);
+    }
+
+    #[test]
+    fn encode_argument_rejects_embedded_nul() {
+        assert!(encode_argument("a\u{0}b").is_err());
+    }
 }
