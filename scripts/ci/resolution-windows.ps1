@@ -11,7 +11,10 @@ Set-Content -Path $table -Value ""
 $flag = "$out\flag"
 Remove-Item $flag -ErrorAction SilentlyContinue
 
-function Add-Row($name, $result) { Add-Content -Path $table -Value "| $name | $result |" }
+function Add-Row($name, $result) {
+  Write-Host "用例: $name => $result"
+  Add-Content -Path $table -Value "| $name | $result |"
+}
 function Fail-Flag { Add-Content -Path $flag -Value "fail" }
 
 # ---- 高危项证据：CLI 是否内嵌 PerMonitorV2 manifest（UTF-8 与 UTF-16LE 都查） ----
@@ -193,7 +196,11 @@ if (Test-Path "$out\win-base.json") {
 function Run-Replay($mode, $extra) {
   & $cli replay "$out\win-base.json" @extra >"$out\replay-$mode.log" 2>&1
   if ($LASTEXITCODE -eq 0) { Add-Row "replay-$mode" "✅ PASS" }
-  else { Add-Row "replay-$mode" "❌ FAIL exit=$LASTEXITCODE"; Fail-Flag }
+  else {
+    Add-Row "replay-$mode" "❌ FAIL exit=$LASTEXITCODE"; Fail-Flag
+    Write-Host "--- replay-$mode 失败日志尾部 ---"
+    Get-Content "$out\replay-$mode.log" -Tail 20 | ForEach-Object { Write-Host "  $_" }
+  }
 }
 
 # ---- 对照组：原分辨率原窗口回放 ----
