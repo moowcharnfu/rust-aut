@@ -731,14 +731,20 @@ impl AXElement {
             async move {
                 let node = accessible(&connection, &object).await?;
                 let mut actions = Vec::new();
+                // GetActions 失败静默降级为空列表，与下方 proxies()/action() 的处理一致。
+                // gnome-calculator 41.1 的 atk-bridge 对 GetActions 直接崩溃（2026-12-20
+                // CI Linux 矩阵全挂的根因），此处不可让该错误沿 ? 上抛导致 inspect/
+                // record/replay 整链失败；空列表只影响 AXPress 优化，回放退回坐标点击。
                 if let Ok(proxies) = node.proxies().await {
                     if let Ok(action) = proxies.action().await {
-                        for action in action.get_actions().await? {
-                            if action.name.to_ascii_lowercase().contains("click")
-                                || action.name.to_ascii_lowercase().contains("press")
-                            {
-                                actions.push("AXPress".to_owned());
-                                break;
+                        if let Ok(entries) = action.get_actions().await {
+                            for action in entries {
+                                if action.name.to_ascii_lowercase().contains("click")
+                                    || action.name.to_ascii_lowercase().contains("press")
+                                {
+                                    actions.push("AXPress".to_owned());
+                                    break;
+                                }
                             }
                         }
                     }
