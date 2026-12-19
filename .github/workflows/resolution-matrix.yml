@@ -1,0 +1,321 @@
+# 分辨率变化录制/回放兼容性矩阵（CI 模拟）。
+#
+# 验证设计（对照组结构）：
+#   1. 会话 A 固定分辨率：录制 -> windowFrame 证据 -> 原样回放（dry-run + 实回放）。
+#   2. 会话 B 变更分辨率/窗口尺寸：dry-run（AX 主路径）、实回放、显式坐标回退。
+# 覆盖不到：DPI >100% 缩放、多显示器混合 DPI、Retina 真机、macOS TCC 可能整体不可用。
+# 各用例 PASS/FAIL 写入 GITHUB_STEP_SUMMARY；必备用例失败则该作业失败。
+
+name: resolution-matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    name: Linux X11（Xvfb 真实分辨率切换）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb x11-utils xdotool dbus-x11 at-spi2-core jq gnome-calculator
+
+      - name: 构建
+        run: cargo build --release --locked
+
+      - name: 录制/回放矩阵
+        run: |
+          set -uo pipefail
+          CLI="$PWD/target/release/rust-aut-cli"
+          OUT="$PWD/artifacts"; mkdir -p "$OUT"
+          TABLE=$(mktemp); FLAG=$(mktemp)
+
+          report() { # report <用例名> <命令...>
+            local name="$1"; shift
+            local rc=0
+            "$@" >"$OUT/$name.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "| $name | ✅ PASS |" >>"$TABLE"
+            else
+              echo "| $name | ❌ FAIL exit=$rc |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+          }
+
+          start_session() { # $1=几何  $2=DISPLAY 编号
+            export DISPLAY=":$2"
+            Xvfb ":$2" -screen 0 "$1" -nolisten tcp >"$OUT/xvfb-$2.log" 2>&1 &
+            XVFB_PID=$!
+            for _ in $(seq 1 50); do
+              xdpyinfo -display ":$2" >/dev/null 2>&1 && break
+              sleep 0.2
+            done
+            eval "$(dbus-launch --sh-syntax)"
+            export NO_AT_BRIDGE=0
+          }
+
+          stop_session() {
+            [ -n "${CALC_PID:-}" ] && kill "$CALC_PID" 2>/dev/null
+            [ -n "${DBUS_SESSION_BUS_PID:-}" ] && kill "$DBUS_SESSION_BUS_PID" 2>/dev/null
+            [ -n "${XVFB_PID:-}" ] && kill "$XVFB_PID" 2>/dev/null
+            sleep 1
+          }
+
+          launch_calc() {
+            gnome-calculator >"$OUT/calculator.log" 2>&1 &
+            CALC_PID=$!
+            WIN=""
+            for _ in $(seq 1 60); do
+              WIN=$(xdotool search --onlyvisible --class gnome-calculator 2>/dev/null | head -n1)
+              [ -n "$WIN" ] && break
+              sleep 0.5
+            done
+            if [ -z "$WIN" ]; then
+              echo "| 启动 Calculator | ❌ 未找到窗口 |" >>"$TABLE"; echo fail >>"$FLAG"; return 1
+            fi
+            sleep 1
+          }
+
+          click_two() { # 在窗口内两个固定比例点各点一次
+            eval "$(xdotool getwindowgeometry --shell "$WIN")"
+            xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT * 8 / 10))" click 1
+            sleep 1.2
+            xdotool mousemove "$((X + WIDTH * 3 / 10))" "$((Y + HEIGHT * 6 / 10))" click 1
+          }
+
+          check_frame() { # 校验脚本首个 click 含 windowFrame
+            if jq -e '[.steps[] | select(.action.type == "click")][0].action.target.windowFrame != null' \
+              "$1" >/dev/null 2>&1; then
+              echo "| windowFrame 已记录 | ✅ |" >>"$TABLE"
+            else
+              echo "| windowFrame 已记录 | ❌ 缺失（比例映射无法生效） |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+          }
+
+          check_record() { # $1=脚本路径 $2=录制退出码
+            if [ "$2" -eq 0 ]; then
+              echo "| record 基准录制 | ✅ PASS |" >>"$TABLE"
+            else
+              echo "| record 基准录制 | ❌ FAIL exit=$2 |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+            check_frame "$1"
+          }
+
+          # ---------- 会话 A：基准分辨率 1440x900 ----------
+          start_session 1440x900 77
+          launch_calc || { stop_session; exit 1; }
+          eval "$(xdotool getwindowgeometry --shell "$WIN")"
+          report inspect-ax "$CLI" inspect --x "$((X + WIDTH / 2))" --y "$((Y + HEIGHT / 2))"
+
+          "$CLI" record -o "$OUT/linux-base.json" --name ci --max-seconds 12 \
+            >"$OUT/record.log" 2>&1 &
+          REC_PID=$!
+          sleep 3
+          click_two
+          wait "$REC_PID"; RC=$?
+          check_record "$OUT/linux-base.json" "$RC"
+
+          report replay-dryrun-base "$CLI" replay "$OUT/linux-base.json" --dry-run
+          report replay-real-base   "$CLI" replay "$OUT/linux-base.json"
+          stop_session
+
+          # ---------- 会话 B：分辨率 1024x768 + 窗口缩小 ----------
+          start_session 1024x768 88
+          launch_calc || { stop_session; exit 1; }
+          xdotool windowsize "$WIN" 500 400
+          sleep 1
+          report replay-dryrun-resized "$CLI" replay "$OUT/linux-base.json" --dry-run
+          report replay-real-resized   "$CLI" replay "$OUT/linux-base.json"
+          report replay-fallback-resized "$CLI" replay "$OUT/linux-base.json" --allow-coordinate-fallback
+          stop_session
+
+          {
+            echo "## Linux 结果"
+            echo
+            echo "| 用例 | 结果 |"
+            echo "|---|---|"
+            cat "$TABLE"
+          } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if grep -q fail "$FLAG"; then
+            echo "Linux 矩阵存在失败用例" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-artifacts
+          path: artifacts/
+
+  windows:
+    name: Windows UIA（分辨率切换 + manifest 证据）
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: 录制/回放矩阵
+        shell: pwsh
+        run: .\scripts\ci\resolution-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-artifacts
+          path: |
+            artifacts/
+            AutoTarget.exe
+
+  macos:
+    name: macOS AX（TCC 尽力而为）
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建
+        run: cargo build --release --locked
+
+      - name: 环境证据
+        run: |
+          csrutil status || true
+          sw_vers
+
+      - name: 权限诊断（决定后续是否可跑）
+        id: doctor
+        run: |
+          mkdir -p "$PWD/artifacts"
+          if "$PWD/target/release/rust-aut-cli" doctor >"$PWD/artifacts/doctor.log" 2>&1; then
+            echo "available=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "available=false" >>"$GITHUB_OUTPUT"
+            {
+              echo "## macOS 结果"
+              echo
+              echo "**结论：TCC 权限在 CI runner 上不可授予（预期受 SIP 限制），E2E 未验证。**"
+              echo
+              echo "| 用例 | 结果 |"
+              echo "|---|---|"
+              echo "| doctor | ❌ 权限不可用（见 tcc.log / doctor.log artifact） |"
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+      - name: 录制/回放矩阵
+        if: steps.doctor.outputs.available == 'true'
+        run: |
+          set -uo pipefail
+          CLI="$PWD/target/release/rust-aut-cli"
+          OUT="$PWD/artifacts"
+          TABLE=$(mktemp); FLAG=$(mktemp)
+
+          report() {
+            local name="$1"; shift
+            local rc=0
+            "$@" >"$OUT/$name.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "| $name | ✅ PASS |" >>"$TABLE"
+            else
+              echo "| $name | ❌ FAIL exit=$rc |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+          }
+
+          brew install cliclick displayplacer jq >/dev/null 2>&1 || true
+          CLICLICK="$(command -v cliclick || true)"
+          if [ -z "$CLICLICK" ]; then
+            echo "| 安装 cliclick | ❌ 失败，无法模拟点击 |" >>"$TABLE"; echo fail >>"$FLAG"
+          fi
+
+          # TCC 注入第二次尝试（doctor 已通过时这是幂等加固）
+          for SVC in kTCCServiceAccessibility kTCCServiceListenEvent; do
+            for CLIENT in "$CLI" "$CLICLICK" "/usr/bin/osascript"; do
+              [ -z "$CLIENT" ] && continue
+              sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+                "INSERT OR REPLACE INTO access VALUES('$SVC','$CLIENT',1,2,2,1,NULL,NULL,0,'unknown',NULL,0,strftime('%s','now'));" \
+                2>>"$OUT/tcc.log" || true
+            done
+          done
+
+          open -a Calculator; sleep 3
+          BOUNDS=$(osascript -e 'tell application "System Events" to tell process "Calculator" to get {position, size} of window 1' 2>/dev/null || true)
+          if [ -z "$BOUNDS" ]; then
+            echo "| 读取 Calculator 窗口 | ❌ osascript 无权限或应用未启动 |" >>"$TABLE"; echo fail >>"$FLAG"
+          else
+            X=$(echo "$BOUNDS" | awk -F', ' '{print $1}')
+            Y=$(echo "$BOUNDS" | awk -F', ' '{print $2}')
+            W=$(echo "$BOUNDS" | awk -F', ' '{print $3}')
+            H=$(echo "$BOUNDS" | awk -F', ' '{print $4}')
+            X1=$((X + W / 2));       Y1=$((Y + H * 8 / 10))
+            X2=$((X + W * 3 / 10));  Y2=$((Y + H * 6 / 10))
+
+            "$CLI" record -o "$OUT/mac-base.json" --name ci --max-seconds 12 >"$OUT/record.log" 2>&1 &
+            REC_PID=$!
+            sleep 3
+            "$CLICLICK" "c:$X1,$Y1"; sleep 1.2
+            "$CLICLICK" "c:$X2,$Y2"
+            wait "$REC_PID"; RC=$?
+            if [ "$RC" -eq 0 ]; then
+              echo "| record 基准录制 | ✅ PASS |" >>"$TABLE"
+            else
+              echo "| record 基准录制 | ❌ FAIL exit=$RC |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+
+            if jq -e '[.steps[] | select(.action.type == "click")][0].action.target.windowFrame != null' \
+              "$OUT/mac-base.json" >/dev/null 2>&1; then
+              echo "| windowFrame 已记录 | ✅ |" >>"$TABLE"
+            else
+              echo "| windowFrame 已记录 | ❌ 缺失（比例映射无法生效） |" >>"$TABLE"; echo fail >>"$FLAG"
+            fi
+
+            report replay-dryrun-base "$CLI" replay "$OUT/mac-base.json" --dry-run
+            report replay-real-base   "$CLI" replay "$OUT/mac-base.json"
+
+            # 分辨率切换；失败退化为窗口缩放
+            DPID=$(displayplacer list 2>/dev/null | grep -o 'id:[A-Za-z0-9-]*' | head -n1 | cut -d: -f2 || true)
+            if [ -n "$DPID" ] && displayplacer "id:$DPID res:1024x768" >/dev/null 2>&1; then
+              echo "| 分辨率切换 1024x768 | ✅ displayplacer 成功 |" >>"$TABLE"
+            else
+              echo "| 分辨率切换 1024x768 | ⚠️ 失败，退化为窗口缩放路径 |" >>"$TABLE"
+            fi
+            osascript -e 'tell application "System Events" to tell process "Calculator"
+              set position of window 1 to {80, 80}
+              set size of window 1 to {420, 320}
+            end tell' >/dev/null 2>&1 || true
+            sleep 1
+
+            report replay-dryrun-resized "$CLI" replay "$OUT/mac-base.json" --dry-run
+            report replay-real-resized   "$CLI" replay "$OUT/mac-base.json"
+            report replay-fallback-resized "$CLI" replay "$OUT/mac-base.json" --allow-coordinate-fallback
+          fi
+
+          {
+            echo "## macOS 结果"
+            echo
+            echo "| 用例 | 结果 |"
+            echo "|---|---|"
+            cat "$TABLE"
+          } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if grep -q fail "$FLAG"; then
+            echo "macOS 矩阵存在失败用例" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-artifacts
+          path: artifacts/
