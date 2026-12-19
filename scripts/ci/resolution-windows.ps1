@@ -172,6 +172,7 @@ public static class Foreground {
   Start-Sleep -Milliseconds 500
   $r = New-Object "Native+RECT"
   [void][Native]::GetWindowRect($hwnd, [ref]$r)
+  Write-Host "诊断: AutoTarget 窗口 rect = L=$($r.L) T=$($r.T) R=$($r.R) B=$($r.B)（期望 ${l},${t},${w}x${h}）"
   # 标题栏按约 30px 估算，返回窗口内按钮 / 文本框的屏幕坐标
   @{ Hwnd = $hwnd; Rect = $r;
      BtnX = $r.L + 95; BtnY = $r.T + 30 + 251;
@@ -248,6 +249,8 @@ Start-Sleep -Seconds 1
 # 300x260 时按钮被截出可视区导致 UIA 定位失败；400x320 保证按钮完整可见
 $win = Start-Target 40 40 400 320
 if (-not $win) { Add-Row "重启 AutoTarget（小窗口）" "❌ 未找到窗口"; Fail-Flag; throw "target window missing after resize" }
+# WinForms 窗口刚显示时 UIA 树可能尚未构建完成，等 2 秒再回放
+Start-Sleep -Seconds 2
 
 Run-Replay "dryrun-resized" @("--dry-run")
 Run-Replay "real-resized" @()
