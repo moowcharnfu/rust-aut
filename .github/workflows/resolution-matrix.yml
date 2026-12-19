@@ -59,12 +59,18 @@ jobs:
 
           start_session() { # $1=几何  $2=DISPLAY 编号
             export DISPLAY=":$2"
-            Xvfb ":$2" -screen 0 "$1" -nolisten tcp >"$OUT/xvfb-$2.log" 2>&1 &
+            # Xvfb 的 -screen 必须带深度参数（如 1440x900x24），缺深度会直接启动失败
+            Xvfb ":$2" -screen 0 "${1}x24" -nolisten tcp >"$OUT/xvfb-$2.log" 2>&1 &
             XVFB_PID=$!
             for _ in $(seq 1 50); do
               xdpyinfo -display ":$2" >/dev/null 2>&1 && break
               sleep 0.2
             done
+            xdpyinfo -display ":$2" >/dev/null 2>&1 || {
+              echo "Xvfb 启动失败（DISPLAY=:${2}）:" >&2
+              cat "$OUT/xvfb-$2.log" >&2 || true
+              return 1
+            }
             eval "$(dbus-launch --sh-syntax)"
             export NO_AT_BRIDGE=0
           }
@@ -124,7 +130,7 @@ jobs:
           }
 
           # ---------- 会话 A：基准分辨率 1440x900 ----------
-          start_session 1440x900 77
+          start_session 1440x900 77 || { echo '会话 A 启动失败' >&2; exit 1; }
           launch_calc || { stop_session; exit 1; }
           eval "$(xdotool getwindowgeometry --shell "$WIN")"
           report inspect-ax "$CLI" inspect --x "$((X + WIDTH / 2))" --y "$((Y + HEIGHT / 2))"
@@ -142,7 +148,7 @@ jobs:
           stop_session
 
           # ---------- 会话 B：分辨率 1024x768 + 窗口缩小 ----------
-          start_session 1024x768 88
+          start_session 1024x768 88 || { echo '会话 B 启动失败' >&2; exit 1; }
           launch_calc || { stop_session; exit 1; }
           xdotool windowsize "$WIN" 500 400
           sleep 1
