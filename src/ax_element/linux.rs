@@ -255,8 +255,14 @@ async fn object_contains_point(
     y: f64,
 ) -> atspi::Result<Option<bool>> {
     let node = accessible(connection, object).await?;
+    // 本函数只被 from_point 的应用级预过滤使用，语义必须是三态：
+    // Some(true)=确认包含 / Some(false)=确认不包含 / None=无法判定。
+    // AT-SPI application 根节点常驻 Visible=false 且 extents=(-1,-1,-1x-1)，
+    // 但其子树（frame）可能可见且包含命中点——把这两种"无法判定"当否定返回，
+    // 预过滤就会整树跳过该应用（2026-12-19 CI Linux 矩阵全挂的根因）。
+    // 放行是安全的：find_at_point 对每个节点独立重查 Visible 与 extents。
     if !node.get_state().await?.contains(State::Visible) {
-        return Ok(Some(false));
+        return Ok(None);
     }
     let Ok(proxies) = node.proxies().await else {
         return Ok(None);
@@ -267,10 +273,14 @@ async fn object_contains_point(
     let Ok((left, top, width, height)) = component.get_extents(CoordType::Screen).await else {
         return Ok(None);
     };
+    // extents 无效（如 AT-SPI application 根节点常返回 (-1,-1,-1x-1)）时无法判定
+    // 命中与否，必须返回 None 放行而不是 Some(false)：from_point 的应用级预过滤
+    // 依赖 "== Some(false)" 跳过应用，把无法判定当否定会整树跳过该应用
+    if width <= 0 || height <= 0 {
+        return Ok(None);
+    }
     Ok(Some(
-        width > 0
-            && height > 0
-            && x >= left as f64
+        x >= left as f64
             && x <= (left + width) as f64
             && y >= top as f64
             && y <= (top + height) as f64,
