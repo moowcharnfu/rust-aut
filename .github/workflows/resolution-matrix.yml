@@ -177,7 +177,8 @@ jobs:
           # 2) AT-SPI 桌面树是否有应用注册（gnome-calculator 经 atk-bridge 注册情况）
           echo "诊断: _NET_WM_PID(xprop) = $(xprop -id "$WIN" _NET_WM_PID 2>&1)"
           echo "诊断: 窗口 WM_CLASS = $(xprop -id "$WIN" WM_CLASS 2>&1)"
-          python3 - <<'PYEOF' 2>&1 || echo "诊断: AT-SPI python dump 失败"
+          # 传窗口几何给 python，对照 AT-SPI extents 是否为屏幕绝对坐标
+          X="$X" Y="$Y" WIDTH="$WIDTH" HEIGHT="$HEIGHT" python3 - <<'PYEOF' 2>&1 || echo "诊断: AT-SPI python dump 失败"
           import os, sys
           os.environ.setdefault("NO_AT_BRIDGE", "0")
           try:
@@ -188,21 +189,36 @@ jobs:
               print(f"诊断: gi/Atspi 导入失败: {exc}")
               sys.exit(0)
 
+          print(f"诊断: X11 窗口几何 = X={os.environ.get('X')} Y={os.environ.get('Y')} {os.environ.get('WIDTH')}x{os.environ.get('HEIGHT')}")
+
           def walk(node, depth):
               if depth > 4 or node is None:
                   return
+              # 各属性独立 try/catch，单项失败不阻断整棵树
+              try:
+                  role = node.get_role_name()
+              except Exception as exc:
+                  print(f"诊断: AT-SPI {'  '*depth}<role 读取失败: {exc}>")
+                  return
               try:
                   name = node.get_name() or ""
-                  role = node.get_role_name()
-                  ext = node.get_extents(Atspi.CoordType.SCREEN, 0)
-                  print(f"诊断: AT-SPI {'  '*depth}{role} name=[{name}] rect=({ext.x},{ext.y},{ext.width}x{ext.height}) pid={node.get_process_id()}")
+              except Exception:
+                  name = "<不可读>"
+              try:
+                  pid = node.get_process_id()
+              except Exception:
+                  pid = "<不可读>"
+              try:
+                  ext = node.get_extents(Atspi.CoordType.SCREEN)
+                  rect = f"({ext.x},{ext.y},{ext.width}x{ext.height})"
               except Exception as exc:
-                  print(f"诊断: AT-SPI {'  '*depth}<读取失败: {exc}>")
-                  return
+                  rect = f"<extents 读取失败: {exc}>"
+              print(f"诊断: AT-SPI {'  '*depth}{role} name=[{name}] rect={rect} pid={pid}")
               for i in range(node.get_child_count()):
                   try:
                       walk(node.get_child_at_index(i), depth + 1)
-                  except Exception:
+                  except Exception as exc:
+                      print(f"诊断: AT-SPI {'  '*depth}<子节点遍历失败: {exc}>")
                       break
 
           try:

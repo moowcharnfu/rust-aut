@@ -1223,6 +1223,16 @@ fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
             if info.path_truncated {
                 bail!("点击目标祖先路径不完整，拒绝生成回放必失败的脚本");
             }
+            // Windows HWND 型控件的 AutomationId 是控件窗口句柄的十进制字符串，
+            // 每个进程实例都不同；写入 target 会让跨进程回放的 AX 主路径与坐标
+            // 回退的硬过滤必然失配（2026-12-19 CI 实测 identifier="262530"），
+            // 因此录制端直接跳过该 identifier，定位仍由 role/title/path 承担
+            #[cfg(target_os = "windows")]
+            let identifier = info.identifier.filter(|value| {
+                !(value.len() <= 10 && value.chars().all(|c| c.is_ascii_digit()))
+            });
+            #[cfg(not(target_os = "windows"))]
+            let identifier = info.identifier;
             Ok(Target {
                 app: Some(AppRef {
                     name: app_name,
@@ -1234,7 +1244,7 @@ fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
                 subrole: info.subrole,
                 role_description: info.role_description,
                 title: info.title,
-                identifier: info.identifier,
+                identifier,
                 description: info.description,
                 placeholder: info.placeholder,
                 dom_identifier: info.dom_identifier,

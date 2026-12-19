@@ -270,29 +270,37 @@ Start-Sleep -Seconds 2
 
 # 诊断（独立观测，不依赖 rust-aut）：用 UIA 直接 dump 小窗口的控件树，
 # 对照录制 path 判断 AX 主路径失配发生在哪一层（树缺 / 标题失配 / path 对齐失败）
-Add-Type -ReferencedAssemblies @('UIAutomationClient','UIAutomationTypes','System.Windows.Forms','System.Drawing') -TypeDefinition @'
-using System; using System.Windows.Automation;
-public static class UiaDump {
-  public static void Dump(IntPtr hwnd) {
-    var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
-    if (root == null) { Console.WriteLine("UIA: FromHandle 返回 null"); return; }
-    Console.WriteLine("UIA 根: " + root.Current.ControlType.ProgrammaticName + " name=[" + root.Current.Name + "] rect=" + root.Current.BoundingRectangle);
-    Walk(root, 0);
-  }
-  static void Walk(System.Windows.Automation.AutomationElement e, int depth) {
-    if (depth > 6) return;
-    var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
-    var child = walker.GetFirstChild(e);
-    while (child != null) {
-      var c = child.Current;
-      Console.WriteLine(new string(' ', depth * 2) + c.ControlType.ProgrammaticName + " name=[" + c.Name + "] automationId=[" + c.AutomationId + "] rect=" + c.BoundingRectangle + " enabled=" + c.IsEnabled);
-      Walk(child, depth + 1);
-      child = walker.GetNextSibling(child);
+# 注意：不用 C# Add-Type（PS 5.1 下编译 UIAutomation 引用会失败，2026-12-19 CI 实测），
+# 直接加载 GAC 程序集后用 PowerShell 递归函数实现
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $uiaRoot = [System.Windows.Automation.AutomationElement]::FromHandle($win.Hwnd)
+  if ($null -eq $uiaRoot) {
+    Write-Host "诊断: UIA FromHandle 返回 null"
+  } else {
+    $rc0 = $uiaRoot.Current
+    Write-Host "诊断: UIA 根 = $($rc0.ControlType.ProgrammaticName) name=[$($rc0.Name)] rect=$($rc0.BoundingRectangle)"
+    function Dump-Uia([System.Windows.Automation.AutomationElement]$node, [int]$depth) {
+      if ($depth -gt 6) { return }
+      $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+      $child = $walker.GetFirstChild($node)
+      while ($null -ne $child) {
+        try {
+          $c = $child.Current
+          Write-Host ("诊断: UIA " + ("  " * $depth) + "$($c.ControlType.ProgrammaticName) name=[$($c.Name)] automationId=[$($c.AutomationId)] rect=$($c.BoundingRectangle) enabled=$($c.IsEnabled)")
+          Dump-Uia $child ($depth + 1)
+        } catch {
+          Write-Host "诊断: UIA $("  " * $depth)<节点读取失败: $_>"
+        }
+        $child = $walker.GetNextSibling($child)
+      }
     }
+    Dump-Uia $uiaRoot 0
   }
+} catch {
+  Write-Host "诊断: UIA dump 失败: $_"
 }
-'@ -ErrorAction SilentlyContinue
-try { [UiaDump]::Dump($win.Hwnd) } catch { Write-Host "诊断: UIA dump 失败: $_" }
 
 Run-Replay "dryrun-resized" @("--dry-run")
 Run-Replay "real-resized" @()
