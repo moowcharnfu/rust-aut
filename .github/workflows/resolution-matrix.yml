@@ -89,9 +89,11 @@ jobs:
             CALC_PID=$!
             WIN=""
             # 注意：gnome-calculator 的 WM_CLASS 是 "Gnome-calculator"（大写 G），
-            # xdotool --class 匹配区分大小写，因此按窗口标题查找
+            # xdotool --class 匹配区分大小写，因此按窗口标题查找。
+            # xdotool 无匹配时返回非零，在 set -eo pipefail 下必须显式 || 罩住命令替换，
+            # 否则第一次无匹配就会静默杀死整个脚本
             for _ in $(seq 1 90); do
-              WIN=$(xdotool search --onlyvisible --name '^Calculator$' 2>/dev/null | head -n1)
+              WIN=$(xdotool search --onlyvisible --name '^Calculator$' 2>/dev/null | head -n1 || true)
               [ -n "$WIN" ] && break
               sleep 0.5
             done
@@ -134,7 +136,7 @@ jobs:
           # ---------- 会话 A：基准分辨率 1440x900 ----------
           start_session 1440x900 77 || { echo '会话 A 启动失败' >&2; exit 1; }
           launch_calc || { stop_session; exit 1; }
-          eval "$(xdotool getwindowgeometry --shell "$WIN")"
+          eval "$(xdotool getwindowgeometry --shell "$WIN")" || { echo 'getwindowgeometry 失败' >&2; stop_session; exit 1; }
           report inspect-ax "$CLI" inspect --x "$((X + WIDTH / 2))" --y "$((Y + HEIGHT / 2))"
 
           "$CLI" record -o "$OUT/linux-base.json" --name ci --max-seconds 12 \
