@@ -244,7 +244,9 @@ else { Add-Row "分辨率切换 800x600" "⚠️ rc=$rc，退化为窗口缩放�
 
 Get-Process AutoTarget -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
-$win = Start-Target 40 40 300 260
+# 注意：按钮位于客户区 (40, 230..272)，窗口客户区高 = H-39(标题栏)，
+# 300x260 时按钮被截出可视区导致 UIA 定位失败；400x320 保证按钮完整可见
+$win = Start-Target 40 40 400 320
 if (-not $win) { Add-Row "重启 AutoTarget（小窗口）" "❌ 未找到窗口"; Fail-Flag; throw "target window missing after resize" }
 
 Run-Replay "dryrun-resized" @("--dry-run")
