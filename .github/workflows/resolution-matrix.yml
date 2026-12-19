@@ -30,11 +30,15 @@ jobs:
         run: |
           sudo apt-get update
           # 编译依赖对齐 release.yml（Tauri -> GTK/WebKitGTK 传递链，缺一个就卡 sys 构建脚本）
+          # openbox：Xvfb 只提供 X server 不提供 WM，无 WM 时 _NET_ACTIVE_WINDOW /
+          # _NET_CLIENT_LIST_STACKING 缺失，frontmost_pid / hit_test 全部失效
+          # （2026-12-19 CI 复现），需要轻量 WM 提供 EWMH 属性
           sudo apt-get install -y --no-install-recommends \
             build-essential libgtk-3-dev libwebkit2gtk-4.0-dev \
             libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev \
             libssl-dev libx11-dev libxdo-dev libxtst-dev \
-            xvfb x11-utils xdotool dbus-x11 at-spi2-core jq gnome-calculator
+            xvfb x11-utils xdotool dbus-x11 at-spi2-core jq gnome-calculator \
+            openbox
 
       - name: 构建
         run: cargo build --release --locked
@@ -78,6 +82,11 @@ jobs:
               cat "$OUT/xvfb-$2.log" >&2 || true
               return 1
             }
+            # 无 WM 时 _NET_ACTIVE_WINDOW / _NET_CLIENT_LIST_STACKING 不存在，
+            # frontmost_pid（焦点采样）与 hit_test（topmost_pid_at_point）全部失效
+            openbox >"$OUT/openbox-$2.log" 2>&1 &
+            WM_PID=$!
+            sleep 1
             eval "$(dbus-launch --sh-syntax)"
             export NO_AT_BRIDGE=0
             # GTK 应用需要 atk-bridge 模块才会向 AT-SPI 注册；XDG_RUNTIME_DIR 是
@@ -101,6 +110,7 @@ jobs:
             [ -n "${CALC_PID:-}" ] && kill "$CALC_PID" 2>/dev/null
             [ -n "${DBUS_SESSION_BUS_PID:-}" ] && kill "$DBUS_SESSION_BUS_PID" 2>/dev/null
             [ -n "${ATSPI_PID:-}" ] && kill "$ATSPI_PID" 2>/dev/null
+            [ -n "${WM_PID:-}" ] && kill "$WM_PID" 2>/dev/null
             [ -n "${XVFB_PID:-}" ] && kill "$XVFB_PID" 2>/dev/null
             sleep 1
           }

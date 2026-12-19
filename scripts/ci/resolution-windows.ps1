@@ -120,7 +120,9 @@ public class TargetApp {
                        StartPosition = FormStartPosition.Manual };
     var b = new Button { Text = "OK", Left = 40, Top = 230, Width = 110, Height = 42 };
     var t = new TextBox { Left = 40, Top = 30, Width = 300 };
-    b.Click += (s, e) => { f.Text = "AutoTarget-Clicked"; };
+    // 注意：不得在点击后修改窗口标题。录制会把点击时刻的窗口标题写入 target.windowTitle，
+    // 若交互导致标题变化，对"新进程"回放时 window_title 硬过滤必然失配（2026-12-19 CI 复现）
+    b.Click += (s, e) => { };
     f.Controls.Add(b); f.Controls.Add(t);
     f.Show(); Application.DoEvents();
     Console.Error.WriteLine("AutoTarget ready");
@@ -183,27 +185,34 @@ public static class Foreground {
 $win = Start-Target 100 100 460 340
 if (-not $win) { Add-Row "启动 AutoTarget" "❌ 未找到窗口"; Fail-Flag; throw "target window missing" }
 
-$rec = Start-Process -FilePath $cli `
-  -ArgumentList "record", "-o", "$out\win-base.json", "--name", "ci", "--max-seconds", "10" `
-  -PassThru -RedirectStandardOutput "$out\record.out.log" -RedirectStandardError "$out\record.err.log"
+# 注意：不能用 Start-Process -PassThru 的 $rec.ExitCode——即使补调无参 WaitForExit()，
+# Windows PowerShell 5.1 下该属性仍可能为 $null（2026-12-19 CI 实测 "FAIL exit=" 空值误报）。
+# 改用 Start-Job 同步执行并经 Receive-Job 取 $LASTEXITCODE，绕开该 quirk
+$recordJob = Start-Job -ScriptBlock {
+  param($cliPath, $outDir)
+  & $cliPath record -o "$outDir\win-base.json" --name ci --max-seconds 10 `
+    >"$outDir\record.out.log" 2>"$outDir\record.err.log"
+  $LASTEXITCODE
+} -ArgumentList $cli, $out
+# Start-Job 异步运行：等待启动窗口期后注入两下点击，再阻塞等录制退出
 Start-Sleep -Seconds 3
 [Native]::Click($win.BtnX, $win.BtnY)
 Start-Sleep -Seconds 1
 [Native]::Click($win.TxtX, $win.TxtY)
-# 注意：必须用进程对象的 WaitForExit() 方法，cmdlet Wait-Process 不会填充 ExitCode；
-# 带超时的 WaitForExit(ms) 返回 true 后须再调一次无参 WaitForExit() 刷新退出码与异步输出，
-# 否则 $rec.ExitCode 可能为 $null（表现为 "FAIL exit=" 空值误报）
-try { if ($rec.WaitForExit(40000)) { $rec.WaitForExit() | Out-Null } } catch {}
-if (-not $rec.HasExited) {
-  Stop-Process -Id $rec.Id -Force
-  Add-Row "record 基准录制" "❌ 超时未退出"; Fail-Flag
-} elseif ($rec.ExitCode -eq 0) {
-  Add-Row "record 基准录制" "✅ PASS"
+if (Wait-Job $recordJob -Timeout 60) {
+  $recRc = Receive-Job $recordJob
+  if ($recRc -eq 0) {
+    Add-Row "record 基准录制" "✅ PASS"
+  } else {
+    Add-Row "record 基准录制" "❌ FAIL exit=$recRc"; Fail-Flag
+    Write-Host "--- record stderr 尾部 ---"
+    Get-Content "$out\record.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+  }
 } else {
-  Add-Row "record 基准录制" "❌ FAIL exit=$($rec.ExitCode)"; Fail-Flag
-  Write-Host "--- record stderr 尾部 ---"
-  Get-Content "$out\record.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+  Stop-Job $recordJob
+  Add-Row "record 基准录制" "❌ 超时未退出"; Fail-Flag
 }
+Remove-Job $recordJob -Force
 
 if (Test-Path "$out\win-base.json") {
   $j = Get-Content "$out\win-base.json" -Raw | ConvertFrom-Json
@@ -221,6 +230,9 @@ if (Test-Path "$out\win-base.json") {
   } else {
     Add-Row "windowFrame 已记录" "❌ 缺失（比例映射无法生效）"; Fail-Flag
   }
+  # 诊断：录制写入 target 的窗口标题与坐标，用于核对 window_title 硬过滤失配假设
+  $firstTarget = ($clicks | Select-Object -First 1).action.target
+  Write-Host "诊断: 首个 click target windowTitle=$($firstTarget.windowTitle) point=$($firstTarget.point -join ',')"
 } else {
   Add-Row "win-base.json 已生成" "❌ 不存在（录制失败，跳过所有回放用例）"; Fail-Flag
   exit 1

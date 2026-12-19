@@ -929,6 +929,18 @@ fn application_window_frame(
     window_title: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<Option<WindowFrame>> {
+    // Windows 的 from_pid 直接返回 hwnd 顶层窗口元素（role=AXWindow）而非应用节点，
+    // 其 RawView 子元素是 TitleBar/Client 等 pane，标题与窗口几何都取不到；
+    // 此时 application 自身就是窗口，先按 AXWindowTitle / 自身 frame 判断
+    #[cfg(target_os = "windows")]
+    if try_string_attr(application, ROLE)?.as_deref() == Some("AXWindow") {
+        let Some(frame) = frame_of(application) else {
+            return Ok(None);
+        };
+        let title = try_string_attr(application, "AXWindowTitle")?;
+        let matches = window_title.is_none_or(|expected| title.as_deref() == Some(expected));
+        return Ok(matches.then_some(frame));
+    }
     let windows = child_elements(application, "AXApplication", deadline)?;
     let mut titled = Vec::new();
     let mut all = Vec::new();
