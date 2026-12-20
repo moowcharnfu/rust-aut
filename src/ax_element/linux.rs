@@ -760,14 +760,13 @@ impl AXElement {
                 let node = accessible(&connection, &object).await?;
                 let proxies = node.proxies().await?;
                 let action = proxies.action().await?;
-                let actions = action.get_actions().await?;
-                for (index, candidate) in actions.iter().enumerate() {
-                    let name = candidate.name.to_ascii_lowercase();
-                    if (name.contains("click") || name.contains("press"))
-                        && action.do_action(index as i32).await?
-                    {
-                        return Ok(());
-                    }
+                // GetActions（批量读 action 列表）与 Properties.Get 同属 atk-bridge
+                // 子对象崩溃路径（2026-12-20 CI 实测 AXPress 路径首次可达后，
+                // 此处的 get_actions() 立即使 gnome-calculator Aborted）。
+                // 因此不读 action 名单，直接执行默认动作：AT-SPI 规范约定
+                // index 0 为默认动作，按钮类元素的默认动作即 click。
+                if action.do_action(0).await? {
+                    return Ok(());
                 }
                 Err(AXError::ActionUnsupported("AXPress".to_owned()))
             }
