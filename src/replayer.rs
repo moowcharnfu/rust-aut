@@ -448,18 +448,6 @@ fn execute_step(
             let initial_pid = located.pid;
             check_replay_progress(stop, deadline)?;
             *active_pid = Some(located.pid);
-            let element_role = located
-                .element
-                .as_ref()
-                .and_then(|found| found.element.string_attribute("AXRole").ok().flatten());
-            eprintln!(
-                "诊断: click target.role={} target.title={:?} click_count={click_count} button={:?} modifiers={:?} element_role={element_role:?} has_element={}",
-                target.role,
-                target.title,
-                button,
-                modifiers,
-                located.element.is_some(),
-            );
             if *button == MouseButton::Left && modifiers.is_empty() && *click_count == 1 {
                 if let Some(element) = &located.element {
                     let supports_press = ax::action_names(&element.element)?
