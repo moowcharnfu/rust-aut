@@ -450,17 +450,9 @@ fn execute_step(
             *active_pid = Some(located.pid);
             if *button == MouseButton::Left && modifiers.is_empty() && *click_count == 1 {
                 if let Some(element) = &located.element {
-                    let role = element
-                        .element
-                        .string_attribute("AXRole")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "<读取失败>".to_owned());
-                    eprintln!("诊断: 回放元素 role={role} target.role={}", target.role);
                     let supports_press = ax::action_names(&element.element)?
                         .iter()
                         .any(|action| action == "AXPress");
-                    eprintln!("诊断: supports_press={supports_press}");
                     check_replay_progress(stop, deadline)?;
                     if supports_press {
                         check_replay_progress(stop, deadline)?;
@@ -1038,7 +1030,7 @@ fn verify_cursor_and_target(
     check_replay_progress(stop, deadline)?;
     let (actual_x, actual_y) = crate::input::cursor_position()?;
     if actual_x != x || actual_y != y {
-        bail!("光标未移动到预期坐标（期望 ({x}, {y})，实际 ({actual_x}, {actual_y})），拒绝点击");
+        bail!("光标未移动到预期坐标，拒绝点击");
     }
     verify_fallback_point(
         target,

@@ -44,20 +44,20 @@ pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
 
     let (connection, screen_index) = x11rb::connect(None)?;
     let screen = &connection.setup().roots[screen_index];
-    let before = connection.query_pointer(screen.root)?.reply()?;
     connection.warp_pointer(x11rb::NONE, screen.root, 0, 0, 0, 0, x as i16, y as i16)?;
-    connection.flush()?;
-    let after = connection.query_pointer(screen.root)?.reply()?;
-    eprintln!(
-        "诊断: warp 前=({}, {}) warp 目标=({}, {}) 同连接读回=({}, {}) display={:?}",
-        before.root_x,
-        before.root_y,
-        x,
-        y,
-        after.root_x,
-        after.root_y,
-        std::env::var("DISPLAY"),
-    );
+    // WarpPointer 是无 reply 的 void 请求：2026-12-20 CI 实测（690a2da 对照），
+    // flush 后立即 drop 连接时该请求可能未被 X server 处理，指针停留原地
+    // （回放读回的是 warp 前位置）。紧跟一个带 reply 的 query_pointer 强制
+    // server 按 X11 请求序处理到 warp 之后并同步返回，消除该竞态；
+    // reply 中指针未到位则显式报错，而不是留给上层坐标校验失败。
+    let reply = connection.query_pointer(screen.root)?.reply()?;
+    if reply.root_x != x as i16 || reply.root_y != y as i16 {
+        return Err(anyhow::anyhow!(
+            "设置光标位置失败：期望 ({x}, {y})，实际 ({}, {})",
+            reply.root_x,
+            reply.root_y
+        ));
+    }
     Ok(())
 }
 
