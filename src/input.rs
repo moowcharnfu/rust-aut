@@ -44,8 +44,20 @@ pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
 
     let (connection, screen_index) = x11rb::connect(None)?;
     let screen = &connection.setup().roots[screen_index];
+    let before = connection.query_pointer(screen.root)?.reply()?;
     connection.warp_pointer(x11rb::NONE, screen.root, 0, 0, 0, 0, x as i16, y as i16)?;
     connection.flush()?;
+    let after = connection.query_pointer(screen.root)?.reply()?;
+    eprintln!(
+        "诊断: warp 前=({}, {}) warp 目标=({}, {}) 同连接读回=({}, {}) display={:?}",
+        before.root_x,
+        before.root_y,
+        x,
+        y,
+        after.root_x,
+        after.root_y,
+        std::env::var("DISPLAY"),
+    );
     Ok(())
 }
 
