@@ -60,6 +60,8 @@ jobs:
             "$@" >"$OUT/$name.log" 2>&1 || rc=$?
             if [ "$rc" -eq 0 ]; then
               echo "用例: $name => ✅ PASS"
+              # PASS 也展示步骤行，便于区分 AXPress/坐标路径（2026-12-20 定性用）
+              grep -a "^\[" "$OUT/$name.log" 2>/dev/null | sed 's/^/  /'
               echo "| $name | ✅ PASS |" >>"$TABLE"
             else
               echo "用例: $name => ❌ FAIL exit=$rc"

@@ -1228,9 +1228,9 @@ fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
             // 回退的硬过滤必然失配（2026-12-19 CI 实测 identifier="262530"），
             // 因此录制端直接跳过该 identifier，定位仍由 role/title/path 承担
             #[cfg(target_os = "windows")]
-            let identifier = info.identifier.filter(|value| {
-                !(value.len() <= 10 && value.chars().all(|c| c.is_ascii_digit()))
-            });
+            let identifier = info
+                .identifier
+                .filter(|value| !(value.len() <= 10 && value.chars().all(|c| c.is_ascii_digit())));
             #[cfg(not(target_os = "windows"))]
             let identifier = info.identifier;
             Ok(Target {
