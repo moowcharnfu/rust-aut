@@ -384,10 +384,14 @@ fn record_events(
         .reply()
         .context("XInput2 初始化失败")?;
     let mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS;
+    // deviceid 必须用 XIAllMasterDevices(1)：0=XIAllDevices 会对每个设备（master +
+    // XTEST slave 等）各投递一份 raw 事件，XTEST 注入的单次点击被录制为两条
+    // raw press，经双击聚合合并成 click_count=2（2026-12-20 CI 诊断确认）。
+    // 订阅 master 后 XTEST 注入的事件在 master 上恰好一条。
     connection.xinput_xi_select_events(
         root,
         &[EventMask {
-            deviceid: 0,
+            deviceid: 1,
             mask: vec![mask],
         }],
     )?;
