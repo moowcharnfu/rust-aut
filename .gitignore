@@ -46,3 +46,6 @@ DerivedData/
 
 # 本地排障临时脚本
 repro11.sh
+
+# 本地 AI 助手配置
+CLAUDE.md
