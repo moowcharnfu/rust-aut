@@ -539,29 +539,37 @@ fn main() {
     });
 }
 
+// 权限检查会建立 AT-SPI 连接（p2p 初始化会遍历 registry 并查询本进程经
+// atk-bridge 注册的 a11y 对象，其应答依赖 GTK 主循环）。必须通过
+// spawn_blocking 在线程池执行：在主线程 block_on 会自死锁至超时，
+// GUI 权限检查恒显示"权限不足"。
 #[tauri::command]
-fn doctor_status() -> Result<DoctorInfo, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
-        if scale != 96 {
-            return Err(format!(
-                "Windows CLI 高 DPI 环境坐标不可靠，请在 PerMonitorV2-aware 进程中运行: DPI={scale}"
-            ));
+async fn doctor_status() -> Result<DoctorInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<DoctorInfo, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+            if scale != 96 {
+                return Err(format!(
+                    "Windows CLI 高 DPI 环境坐标不可靠，请在 PerMonitorV2-aware 进程中运行: DPI={scale}"
+                ));
+            }
         }
-    }
-    let accessibility = permissions::ax_trusted();
-    let keyboard = permissions::keyboard_tap_available();
-    let mouse = permissions::mouse_tap_available();
-    let app_count = rust_aut::app::running_apps()
-        .map(|apps| apps.len())
-        .unwrap_or(0);
-    Ok(DoctorInfo {
-        accessibility,
-        keyboard,
-        mouse,
-        app_count,
+        let accessibility = permissions::ax_trusted();
+        let keyboard = permissions::keyboard_tap_available();
+        let mouse = permissions::mouse_tap_available();
+        let app_count = rust_aut::app::running_apps()
+            .map(|apps| apps.len())
+            .unwrap_or(0);
+        Ok(DoctorInfo {
+            accessibility,
+            keyboard,
+            mouse,
+            app_count,
+        })
     })
+    .await
+    .map_err(|error| format!("权限检查任务异常: {error}"))?
 }
 
 #[tauri::command]
