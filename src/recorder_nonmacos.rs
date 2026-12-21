@@ -35,9 +35,7 @@ fn spawn_worker(output_name: Option<String>, stop: Arc<AtomicBool>) -> Result<Wo
                 };
                 let builder_result = (|| -> Result<Script> {
                     while let Ok(event) = receiver.recv() {
-                        if let Err(error) = builder.accept(event) {
-                            return Err(error);
-                        }
+                        builder.accept(event)?;
                     }
                     builder.finish(output_name)
                 })();

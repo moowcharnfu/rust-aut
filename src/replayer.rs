@@ -585,14 +585,7 @@ fn execute_step(
             with_modifiers(
                 enigo,
                 modifiers,
-                |input| {
-                    let key_code = if cfg!(target_os = "windows") {
-                        *key_code | 0xff00
-                    } else {
-                        *key_code
-                    };
-                    input.raw(key_code, Direction::Click)
-                },
+                |input| input.raw(*key_code, Direction::Click),
                 stop,
                 deadline,
             )?;
@@ -627,22 +620,89 @@ fn input_text(
     deadline: Instant,
 ) -> Result<()> {
     let pid = active_pid.context("输入文本缺少目标应用锚点")?;
+    // 128 字符一批意味着中途弹窗/焦点切换时最多把整批送错控件；缩小分块把
+    // 错投上限压到 32 字符。AX 焦点身份查询在 Linux 是逐节点 D-Bus 遍历
+    // （find_focused），不能每块都查，由 InputFocusGuard 按 500ms 节流。
+    const TEXT_CHUNK_CHARS: usize = 32;
+    let mut focus_guard = InputFocusGuard::new();
     let mut chunk = String::new();
     for character in text.chars() {
         chunk.push(character);
-        if chunk.chars().count() >= 128 {
-            verify_input_target(pid, stop, deadline)?;
+        if chunk.chars().count() >= TEXT_CHUNK_CHARS {
+            focus_guard.verify(pid, stop, deadline)?;
             enigo.text(&chunk).context("输入文本失败")?;
             chunk.clear();
-            verify_input_target(pid, stop, deadline)?;
+            focus_guard.verify(pid, stop, deadline)?;
         }
     }
     if !chunk.is_empty() {
-        verify_input_target(pid, stop, deadline)?;
+        focus_guard.verify(pid, stop, deadline)?;
         enigo.text(&chunk).context("输入文本失败")?;
-        verify_input_target(pid, stop, deadline)?;
+        focus_guard.verify(pid, stop, deadline)?;
     }
     Ok(())
+}
+
+/// AX 焦点身份重查间隔：Linux 上 focused_element_status 需逐节点 D-Bus 遍历，
+/// 录制端 FocusTracker 以 10ms 间隔连续调用证明可行，但回放侧无必要逐块查询；
+/// 节流后最坏情况约 2 次查询/秒，与录制端同量级。
+const FOCUS_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 文本输入期间的焦点漂移守卫：前台 PID 硬校验每块必做（三平台均为轻量
+/// 调用）；AX 焦点身份软校验按 FOCUS_RECHECK_INTERVAL 节流，首查建立基线，
+/// 之后与基线弱比对检测同应用内的控件漂移（弹窗、对话框、自动焦点切换）。
+/// 身份查询不可用（含 Linux atk-bridge 2.44 环境的 AXUnknown 拒绝）时降级为
+/// 仅 PID 校验，不阻塞输入。
+struct InputFocusGuard {
+    baseline: Option<ax::FocusIdentity>,
+    last_attempt: Option<Instant>,
+}
+
+impl InputFocusGuard {
+    fn new() -> Self {
+        Self {
+            baseline: None,
+            last_attempt: None,
+        }
+    }
+
+    fn verify(&mut self, pid: i32, stop: &Arc<AtomicBool>, deadline: Instant) -> Result<()> {
+        verify_input_target(pid, stop, deadline)?;
+        let now = Instant::now();
+        if self
+            .last_attempt
+            .is_some_and(|at| now.duration_since(at) < FOCUS_RECHECK_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_attempt = Some(now);
+        let identity = match ax::focused_element_status() {
+            Ok(Some((identity, _secure))) => identity,
+            Ok(None) | Err(_) => return Ok(()),
+        };
+        if identity.pid != pid {
+            bail!(
+                "输入过程中焦点已切换到其他应用（PID={}），拒绝继续输入",
+                identity.pid
+            );
+        }
+        if let Some(expected) = &self.baseline {
+            // 弱比对（role+identifier+domIdentifier）：浏览器会在按键后才补齐
+            // 语义属性，与录制端 FocusTracker 同款口径，避免属性延迟造成误报。
+            if expected.role != identity.role
+                || expected.identifier != identity.identifier
+                || expected.dom_identifier != identity.dom_identifier
+            {
+                bail!(
+                    "输入过程中焦点控件已变化（{} -> {}），拒绝继续输入",
+                    expected.role,
+                    identity.role
+                );
+            }
+        }
+        self.baseline = Some(identity);
+        Ok(())
+    }
 }
 
 fn focus_target(

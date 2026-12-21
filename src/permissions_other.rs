@@ -33,6 +33,15 @@ pub fn ensure_recording_permissions() -> Result<()> {
 pub fn request_input_permission() {}
 
 pub fn doctor() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        // 与桌面端 doctor_status 同口径：CLI 进程虽经 build.rs 嵌入
+        // PerMonitorV2 清单，仍显式提示非 96 DPI 环境坐标回放不可靠。
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+        if scale != 96 {
+            println!("警告: Windows 高 DPI 环境坐标回放不可靠，请在 PerMonitorV2-aware 进程中运行: DPI={scale}");
+        }
+    }
     let ax_error = ax_trusted_error();
     let trusted = ax_error.is_none();
     let keyboard = keyboard_tap_available();
