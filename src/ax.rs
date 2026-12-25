@@ -12,6 +12,7 @@ pub use crate::ax_element::AXElement as Element;
 pub const ROLE: &str = "AXRole";
 pub const SUBROLE: &str = "AXSubrole";
 pub const TITLE: &str = "AXTitle";
+pub const ROLE_DESCRIPTION: &str = "AXRoleDescription";
 pub const IDENTIFIER: &str = "AXIdentifier";
 pub const DESCRIPTION: &str = "AXDescription";
 pub const PLACEHOLDER: &str = "AXPlaceholderValue";
@@ -26,6 +27,22 @@ const MAX_CHILDREN: usize = 4_096;
 const MAX_WINDOWS: usize = 128;
 const MAX_DEPTH: usize = 64;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 搜索预算耗尽类错误（时间预算或节点/队列上限）是可自愈的瞬态：大页面 AX 树
+/// 惰性构建可能击穿单次预算，重试仍有机会命中；调用方可据此决定退避重试。
+/// 以错误链文本匹配，与 find_best_with_policy 中 bail! 的文案保持同步。
+pub fn is_search_budget_error(error: &anyhow::Error) -> bool {
+    const PREFIXES: [&str; 3] = [
+        "AX 树搜索超过时间预算",
+        "AX 树搜索节点超过上限",
+        "AX 树搜索队列超过上限",
+    ];
+    error.chain().any(|error| {
+        PREFIXES
+            .iter()
+            .any(|prefix| error.to_string().starts_with(prefix))
+    })
+}
 const ATTR_READ_ATTEMPTS: usize = 2;
 const ATTR_READ_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// 无窗口参考系时的几何邻近半径，保持历史脚本的评分行为不变。
@@ -391,7 +408,9 @@ pub(crate) fn element_info_until(
     element: &AXElement,
     deadline: Option<Instant>,
 ) -> Result<ElementInfo> {
-    element_info_with(element, deadline, &|_| true)
+    // AXRoleDescription 仅用于弱匹配与展示；读取失败按无值处理（保持历史容错，
+    // 避免单个节点返回 kAXErrorFailure 中断录制、inspect 与安全焦点确认）。
+    element_info_with(element, deadline, &|name| name != ROLE_DESCRIPTION)
 }
 
 /// 定位搜索专用：目标脚本没有引用的属性读不出来时按无值处理，
@@ -421,9 +440,7 @@ fn element_info_with(
     check_ax_progress(deadline)?;
     let subrole = reader.string(element, SUBROLE)?;
     check_ax_progress(deadline)?;
-    let role_description = try_string_attr(element, "AXRoleDescription")
-        .unwrap_or(None)
-        .filter(|value| !value.is_empty());
+    let role_description = reader.string(element, ROLE_DESCRIPTION)?;
     check_ax_progress(deadline)?;
     let title = reader.string(element, TITLE)?;
     check_ax_progress(deadline)?;
@@ -463,6 +480,7 @@ fn element_info_with(
 fn attr_required(target: &Target, name: &str) -> bool {
     match name {
         SUBROLE => target.subrole.is_some(),
+        ROLE_DESCRIPTION => target.role_description.is_some(),
         TITLE => target.title.is_some(),
         IDENTIFIER => target.identifier.is_some(),
         DESCRIPTION => target.description.is_some(),
@@ -1089,6 +1107,9 @@ pub fn identifier_fallback_target(target: &Target) -> Option<Target> {
     }
     let mut fallback = target.clone();
     fallback.title = None;
+    // 浏览器窗口标题即页面标题（常带动态后缀/未保存标记），页面跳转或标题变化后
+    // 若仍硬过滤 window_title，identifier 回退会同样失配；与 title/path 标题一并丢弃。
+    fallback.window_title = None;
     for part in &mut fallback.path {
         part.title = None;
     }
@@ -1284,7 +1305,7 @@ fn find_best_with_policy(
         if !stale_nodes_are_acceptable(target, best.is_some()) {
             bail!("AX 树存在关键属性不可读的节点，无法安全判断目标是否唯一");
         }
-        eprintln!("提示：AX 树存在属性不可读节点，已按 identifier/domIdentifier 锚点确认唯一匹配");
+        log::warn!("AX 树存在属性不可读节点，已按 identifier/domIdentifier 锚点确认唯一匹配");
     }
     let Some(best) = best else {
         return Ok(None);
@@ -1470,6 +1491,7 @@ mod tests {
             role: "AXButton".to_owned(),
             title: Some("全部清除".to_owned()),
             identifier: Some("_NS:407".to_owned()),
+            window_title: Some("动态窗口标题".to_owned()),
             path: vec![
                 PathPart {
                     role: "AXApplication".to_owned(),
@@ -1492,6 +1514,7 @@ mod tests {
         };
         let fallback = identifier_fallback_target(&target).unwrap();
         assert!(fallback.title.is_none());
+        assert!(fallback.window_title.is_none());
         assert!(fallback.path[0].title.is_none());
         assert_eq!(fallback.identifier.as_deref(), Some("_NS:407"));
         assert_eq!(fallback.path[3].role, "AXButton");

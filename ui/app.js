@@ -73,7 +73,9 @@ function log(message, kind = "") {
 
 function setDirty(dirty) {
   state.currentDirty = dirty;
-  invoke("set_dirty", { dirty: dirty }).catch(function () {});
+  invoke("set_dirty", { dirty: dirty }).catch(function (error) {
+    console.warn("设置脏状态失败:", error);
+  });
 }
 
 function setBusy(busy) {
@@ -313,7 +315,9 @@ async function saveScript() {
   try {
     if (!path) path = await invoke("pick_save_path", {});
     if (!path) return;
-    invoke("set_saving", { saving: true }).catch(function () {});
+    invoke("set_saving", { saving: true }).catch(function (error) {
+      console.warn("设置保存状态失败:", error);
+    });
     const script = Object.assign({}, state.current);
     delete script.path;
     await invoke("save_script", { path: path, script: script });
@@ -325,7 +329,9 @@ async function saveScript() {
   } catch (error) {
     log("保存失败：" + error, "error");
   } finally {
-    invoke("set_saving", { saving: false }).catch(function () {});
+    invoke("set_saving", { saving: false }).catch(function (error) {
+      console.warn("清除保存状态失败:", error);
+    });
     setBusy(false);
   }
 }
@@ -491,6 +497,8 @@ async function validateSession() {
     const summary = await invoke("validate_session", { config: config });
     if (elements.cookieInput.value === snapshot) {
       log("Cookie 配置有效：" + summary, "success");
+      // 仅在校验成功后清除输入框中的敏感内容，失败时保留用户输入以便修正。
+      elements.cookieInput.value = "";
     } else {
       log("Cookie 配置已变更，请重新校验当前内容", "warn");
     }
@@ -501,7 +509,6 @@ async function validateSession() {
       log("Cookie 配置已变更，请重新校验当前内容", "warn");
     }
   } finally {
-    if (elements.cookieInput.value === snapshot) elements.cookieInput.value = "";
     state.validating = false;
     setBusy(state.busy);
   }
@@ -670,7 +677,9 @@ async function restoreOperation() {
 }
 
 window.addEventListener("pagehide", function () {
-  invoke("set_dirty", { dirty: false }).catch(function () {});
+  invoke("set_dirty", { dirty: false }).catch(function (error) {
+    console.warn("页面隐藏时清除脏状态失败:", error);
+  });
 });
 
 window.addEventListener("beforeunload", function (event) {

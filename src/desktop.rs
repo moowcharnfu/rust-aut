@@ -402,6 +402,7 @@ fn serve_ui(mut stream: std::net::TcpStream, expected_hosts: &[String]) {
 }
 
 fn main() {
+    util::init_logger();
     util::install_interrupt_handler().expect("failed to install interrupt handler");
     let server = StaticServer::start().expect("failed to start local UI server");
     let url = server.url.clone();
@@ -876,10 +877,8 @@ fn stop_operation(state: State<'_, AppState>, expected_generation: u64) -> Resul
     state
         .inner
         .request_stop_for_generation(expected_generation)?;
-    // 主队列输入会话在 drain 循环开头检查这个标志；
-    // 从非主线程置位可以让“停止”绕过被慢输入占住的主线程。
-    #[cfg(target_os = "macos")]
-    rust_aut::input_macos::request_stop();
+    // 主队列输入会话的 drain 循环直接检查 generation 作用域的 stop 标志，
+    // request_stop_for_generation 已置位该标志，无需额外调用全局停止函数。
     Ok(())
 }
 

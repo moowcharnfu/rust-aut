@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,18 +13,55 @@ use x11rb::protocol::xproto::{
     Atom, ClientMessageData, ClientMessageEvent, EventMask, GetPropertyReply, MapState, Window,
     CLIENT_MESSAGE_EVENT,
 };
+use x11rb::rust_connection::RustConnection as X11RawConnection;
 
 use super::{AppNotFound, RunningApp};
 
+thread_local! {
+    static X11_CONNECTION: std::cell::RefCell<Option<(Rc<X11RawConnection>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 获取线程级缓存的 X11 连接，避免每次操作重复与 X server 握手。
+/// X11 连接非线程安全，thread_local 保证同线程复用、跨线程隔离；
+/// x11rb 的 RustConnection 不实现 Clone，同线程内用 Rc 共享。
+fn x11_connection() -> Result<(Rc<X11RawConnection>, usize)> {
+    let cached = X11_CONNECTION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(connection, screen_index)| (Rc::clone(connection), *screen_index))
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let (connection, screen_index) = x11rb::connect(None).context("连接 X11 失败")?;
+    let connection = Rc::new(connection);
+    X11_CONNECTION.with(|slot| {
+        *slot.borrow_mut() = Some((Rc::clone(&connection), screen_index));
+    });
+    Ok((connection, screen_index))
+}
+
+/// 连接出错（如 X server 重启）后重置当前线程缓存，下次调用重建连接。
+fn reset_x11_connection() {
+    X11_CONNECTION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 static LAUNCHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
-static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn track_launched_child(child: Child) {
     LAUNCHED_CHILDREN
         .lock()
         .unwrap_or_else(|_| panic!("启动进程锁损坏"))
         .push(child);
-    if !REAPER_STARTED.swap(true, Ordering::SeqCst) {
+    // 用 Once 保证只启动一个 reaper 线程，持续运行直到进程退出。
+    // 不做空列表退出：避免 reaper 退出与新子进程添加之间的竞态窗口
+    // （原 REAPER_STARTED 标志在 check 与 store 之间存在窗口，新子进程
+    // 可能无人回收）。reaper 线程持续轮询，开销可忽略（100ms 间隔）。
+    static REAPER_ONCE: std::sync::Once = std::sync::Once::new();
+    REAPER_ONCE.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_millis(100));
             let mut children = LAUNCHED_CHILDREN
@@ -39,12 +77,8 @@ fn track_launched_child(child: Child) {
                     index += 1;
                 }
             }
-            if children.is_empty() {
-                REAPER_STARTED.store(false, Ordering::SeqCst);
-                return;
-            }
         });
-    }
+    });
 }
 use crate::script::AppRef;
 
@@ -172,33 +206,39 @@ fn managed_windows(connection: &impl RustConnection, root: Window) -> Result<Vec
 }
 
 pub fn running_apps() -> Result<Vec<RunningApp>> {
-    let (connection, screen_index) = x11rb::connect(None).context("连接 X11 失败")?;
-    let screen = &connection.setup().roots[screen_index];
-    let wm_name = connection.intern_atom(false, b"WM_NAME")?.reply()?.atom;
-    let net_wm_name = connection
-        .intern_atom(false, b"_NET_WM_NAME")?
-        .reply()?
-        .atom;
-    let net_wm_pid = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
-    let utf8_string = connection.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
-    let windows = managed_windows(&connection, screen.root)?;
-    let mut apps = Vec::new();
-    let mut seen = HashSet::new();
-    for window in windows {
-        if let Some(app) = window_info(
-            &connection,
-            window,
-            wm_name,
-            net_wm_name,
-            net_wm_pid,
-            utf8_string,
-        ) {
-            if seen.insert(app.pid) {
-                apps.push(app);
+    let result = (|| -> Result<Vec<RunningApp>> {
+        let (connection, screen_index) = x11_connection()?;
+        let screen = &connection.setup().roots[screen_index];
+        let wm_name = connection.intern_atom(false, b"WM_NAME")?.reply()?.atom;
+        let net_wm_name = connection
+            .intern_atom(false, b"_NET_WM_NAME")?
+            .reply()?
+            .atom;
+        let net_wm_pid = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let utf8_string = connection.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+        let windows = managed_windows(&*connection, screen.root)?;
+        let mut apps = Vec::new();
+        let mut seen = HashSet::new();
+        for window in windows {
+            if let Some(app) = window_info(
+                &*connection,
+                window,
+                wm_name,
+                net_wm_name,
+                net_wm_pid,
+                utf8_string,
+            ) {
+                if seen.insert(app.pid) {
+                    apps.push(app);
+                }
             }
         }
+        Ok(apps)
+    })();
+    if result.is_err() {
+        reset_x11_connection();
     }
-    Ok(apps)
+    result
 }
 
 pub fn owner_name(pid: i32) -> Option<String> {
@@ -214,35 +254,37 @@ pub fn localized_name(pid: i32) -> Option<String> {
 }
 
 pub fn frontmost_pid() -> Option<i32> {
-    let (connection, screen_index) = x11rb::connect(None).ok()?;
-    let screen = &connection.setup().roots[screen_index];
-    let active = connection
-        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let reply = connection
-        .get_property(false, screen.root, active, Atom::from(33_u32), 0, 1)
-        .ok()?
-        .reply()
-        .ok()?;
-    if reply.value.len() < 4 {
-        return None;
+    // 区分两类"无结果"：IO 层失败（连接断开/请求出错）需重置连接缓存，
+    // 业务性无结果（如窗口缺少 _NET_WM_PID 属性）属正常，不应重置——否则
+    // 在无 PID 属性的窗口管理器下，热点路径每次调用都重建 X11 连接。
+    let result = (|| -> Result<Option<i32>> {
+        let (connection, screen_index) = x11_connection()?;
+        let screen = &connection.setup().roots[screen_index];
+        let active = connection
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let reply = connection
+            .get_property(false, screen.root, active, Atom::from(33_u32), 0, 1)?
+            .reply()?;
+        if reply.value.len() < 4 {
+            return Ok(None);
+        }
+        let window = Window::from(u32::from_le_bytes(
+            reply.value[..4]
+                .try_into()
+                .map_err(|error| anyhow::anyhow!("读取活动窗口属性失败: {error}"))?,
+        ));
+        let pid_atom = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let pid = connection
+            .get_property(false, window, pid_atom, Atom::from(6_u32), 0, 1)?
+            .reply()?;
+        Ok(property_pid(&pid))
+    })();
+    if result.is_err() {
+        reset_x11_connection();
     }
-    let window = Window::from(u32::from_le_bytes(reply.value[..4].try_into().ok()?));
-    let pid_atom = connection
-        .intern_atom(false, b"_NET_WM_PID")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let pid = connection
-        .get_property(false, window, pid_atom, Atom::from(6_u32), 0, 1)
-        .ok()?
-        .reply()
-        .ok()?;
-    property_pid(&pid)
+    result.ok()
 }
 
 pub fn bundle_id(pid: i32) -> Option<String> {
@@ -321,7 +363,15 @@ pub fn process_start(pid: i32) -> Option<u64> {
 
 pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> Result<()> {
     super::check_progress(stop, replay_deadline)?;
-    let (connection, screen_index) = x11rb::connect(None).context("连接 X11 失败")?;
+    let result = activate_connected(pid, stop, replay_deadline);
+    if result.is_err() {
+        reset_x11_connection();
+    }
+    result
+}
+
+fn activate_connected(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> Result<()> {
+    let (connection, screen_index) = x11_connection()?;
     let screen = &connection.setup().roots[screen_index];
     let active = connection
         .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
@@ -333,7 +383,7 @@ pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> R
         .find(|app| app.pid == pid)
         .with_context(|| format!("应用没有可见窗口，PID={pid}"))?;
     let _ = app;
-    let windows = managed_windows(&connection, screen.root)?;
+    let windows = managed_windows(&*connection, screen.root)?;
     let pid_atom = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
     let window = windows
         .into_iter()
@@ -372,10 +422,10 @@ pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> R
         .check()?;
     connection.flush()?;
     let deadline =
-        Instant::now() + Duration::from_secs(2).min(super::remaining_budget(replay_deadline)?);
+        Instant::now() + Duration::from_secs(5).min(super::remaining_budget(replay_deadline)?);
     loop {
         super::check_progress(stop, replay_deadline)?;
-        if active_window(&connection, screen.root) == Some(window) {
+        if active_window(&*connection, screen.root) == Some(window) {
             return Ok(());
         }
         if Instant::now() >= deadline {

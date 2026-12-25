@@ -20,6 +20,34 @@ type CdpSocket = WebSocket<TcpStream>;
 const MAX_HTTP_BYTES: usize = 1024 * 1024;
 const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 判断 CDP 错误码是否可重试。
+/// 可重试错误：服务端资源暂时不可用、内部错误等瞬时故障（-32000/-32603）。
+/// 不可重试错误：-32600 无效请求、-32601 方法不存在、-32602 参数无效、
+/// -32001 目标不存在等永久性错误。
+fn is_retryable_cdp_error(code: i64) -> bool {
+    matches!(
+        code,
+        -32000 // Server error（资源暂时不可用等）
+            | -32603 // Internal JSON-RPC error
+    )
+}
+
+/// 从 CDP 失败错误中提取错误码。`command_until` 的报错文案固定为
+/// "CDP {method} 失败，错误码 {code}（可重试/不可重试）"，按此格式提取。
+/// 提取失败（错误链无匹配文案）时返回 None，调用方按保守策略处理。
+fn cdp_error_code(error: &anyhow::Error) -> Option<i64> {
+    error
+        .chain()
+        .filter_map(|error| {
+            let message = error.to_string();
+            let start = message.find("错误码 ")?;
+            let rest = &message[start + "错误码 ".len()..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            rest[..end].parse::<i64>().ok()
+        })
+        .next()
+}
+
 #[derive(Clone)]
 struct AppliedCookie {
     name: String,
@@ -206,8 +234,23 @@ impl ChromiumProvider {
             }
         }
         if self.socket.is_some() {
-            if let Err(error) = self.reconcile_pending(deadline) {
-                first_error.get_or_insert(error);
+            // 清理操作失败时进行有限次退避重试，避免单次网络抖动导致清理项永久残留。
+            // 仅对可重试的 CDP 错误（-32000/-32603）重试；永久性错误立即记录并
+            // 停止，避免对方法不存在/目标不存在等重试浪费退避预算。
+            for attempt in 0..3 {
+                match self.reconcile_pending(deadline) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let retryable = cdp_error_code(&error).is_some_and(is_retryable_cdp_error);
+                        let backoff = Duration::from_millis(200 * (attempt + 1));
+                        if retryable && attempt < 2 && Instant::now() + backoff < deadline {
+                            std::thread::sleep(backoff);
+                            continue;
+                        }
+                        first_error.get_or_insert(error);
+                        break;
+                    }
+                }
             }
         }
         if let Some(socket) = self.socket.as_mut() {
@@ -734,9 +777,14 @@ impl ChromiumProvider {
             let value = match serde_json::from_slice::<Value>(response.as_bytes()) {
                 Ok(value) => value,
                 Err(error) => {
-                    eprintln!(
-                        "警告：忽略无法解析的 CDP 文本消息: {error}; message={}",
-                        response.as_str()
+                    // CDP 消息可能含 Cookie/页面数据，仅截断预览前 200 字符避免整包刷屏。
+                    let preview: String = response
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                        .replace('\n', " ");
+                    log::warn!(
+                        "忽略无法解析的 CDP 文本消息: {error}; message 前 200 字符预览: {preview}"
                     );
                     continue;
                 }
@@ -746,7 +794,11 @@ impl ChromiumProvider {
             }
             if let Some(error) = value.get("error") {
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                bail!("CDP {method} 失败，错误码 {code}");
+                if is_retryable_cdp_error(code) {
+                    bail!("CDP {method} 失败，错误码 {code}（可重试）");
+                } else {
+                    bail!("CDP {method} 失败，错误码 {code}（不可重试）");
+                }
             }
             return Ok(value.get("result").cloned().unwrap_or_else(|| json!({})));
         }

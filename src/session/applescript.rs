@@ -19,13 +19,11 @@ pub struct AppleScriptProvider {
     prepared: bool,
     applied_cookies: Vec<Cookie>,
     applied_local_storage: BTreeMap<String, String>,
-    applied_session_storage: BTreeMap<String, String>,
     nonce_key: Option<String>,
     nonce_value: Option<String>,
     pending_nonce: Option<(String, String)>,
     pending_cookies: Vec<Cookie>,
     pending_local_storage: BTreeMap<String, String>,
-    pending_session_storage: BTreeMap<String, String>,
     uncertain_writes: bool,
     preparing: bool,
     prepare_deadline: Option<Instant>,
@@ -41,13 +39,11 @@ impl AppleScriptProvider {
             prepared: false,
             applied_cookies: Vec::new(),
             applied_local_storage: BTreeMap::new(),
-            applied_session_storage: BTreeMap::new(),
             nonce_key: None,
             nonce_value: None,
             pending_nonce: None,
             pending_cookies: Vec::new(),
             pending_local_storage: BTreeMap::new(),
-            pending_session_storage: BTreeMap::new(),
             uncertain_writes: false,
             preparing: false,
             prepare_deadline: None,
@@ -113,6 +109,44 @@ impl AppleScriptProvider {
                     }
                 }
             }
+        }
+        // 预检：启动浏览器前向目标应用发送一次无害 Apple Event（查询其名称）。
+        // 纯本地 JXA（return 1+1）不发 Apple Events，无法触发 TCC 权限判定——
+        // 自动化权限缺失时只有真正向目标 app 发事件才会失败，因此预检必须对
+        // 目标 app 发事件。带 3s 进程级超时，避免权限弹窗无人应答时挂死。
+        let precheck_script = format!("tell application {quoted:app_name} to get name");
+        let mut precheck = Command::new("osascript")
+            .args(["-e", &precheck_script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        let precheck_outcome = if let Ok(mut child) = precheck {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut status = Err(anyhow::anyhow!("osscript 预检超时"));
+            loop {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    status = Ok(exit.success());
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    terminate_osascript(&mut child);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            status
+        } else {
+            Err(anyhow::anyhow!("无法执行 osascript 预检"))
+        };
+        match precheck_outcome {
+            Ok(true) => {}
+            Ok(false) => bail!(
+                "AppleScript 预检失败（目标应用未授予自动化权限）；请在系统设置中为 rust-aut \
+                 授予自动化权限，Safari 还需在“开发”菜单允许来自 Apple Events 的 JavaScript"
+            ),
+            Err(error) => bail!("无法执行 osascript 预检: {error}；请确认 macOS 自动化权限已授予"),
         }
         let mut open = Command::new("open");
         open.arg("-a")
@@ -195,7 +229,6 @@ impl AppleScriptProvider {
             self.applied_cookies.push(cookie.clone());
         }
         self.apply_storage("localStorage", &config.local_storage)?;
-        self.apply_storage("sessionStorage", &config.session_storage)?;
         Ok(())
     }
 
@@ -243,40 +276,33 @@ impl AppleScriptProvider {
             }
         }
         self.applied_cookies = remaining_cookies;
-        let local_storage = self.applied_local_storage.clone();
-        let session_storage = self.applied_session_storage.clone();
-        for (storage, values) in [
-            ("localStorage", &local_storage),
-            ("sessionStorage", &session_storage),
-        ] {
-            let keys = values.keys().cloned().collect::<Vec<_>>();
-            for key in keys {
-                if Instant::now() >= deadline {
-                    first_error.get_or_insert_with(|| anyhow!("浏览器会话清理超过 30 秒总时限"));
-                    continue;
-                }
-                let value = values.get(&key).cloned().context("缺少存储写入值")?;
-                if let Err(error) = self.remove_storage_key(storage, &key, &value) {
-                    first_error.get_or_insert(error);
-                } else {
-                    match storage {
-                        "localStorage" => {
-                            self.applied_local_storage.remove(&key);
-                        }
-                        "sessionStorage" => {
-                            self.applied_session_storage.remove(&key);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
+        // 仅清理 localStorage：JXA Provider 的 sessionStorage 配置在 prepare
+        // 阶段即被拒绝（标签页身份无法保证），不存在需要清理的 sessionStorage 写入。
+        let keys = self
+            .applied_local_storage
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if Instant::now() >= deadline {
+                first_error.get_or_insert_with(|| anyhow!("浏览器会话清理超过 30 秒总时限"));
+                continue;
+            }
+            let value = self
+                .applied_local_storage
+                .get(&key)
+                .cloned()
+                .context("缺少存储写入值")?;
+            if let Err(error) = self.remove_storage_key("localStorage", &key, &value) {
+                first_error.get_or_insert(error);
+            } else {
+                self.applied_local_storage.remove(&key);
             }
         }
         if self.applied_cookies.is_empty()
             && self.applied_local_storage.is_empty()
-            && self.applied_session_storage.is_empty()
             && self.pending_cookies.is_empty()
             && self.pending_local_storage.is_empty()
-            && self.pending_session_storage.is_empty()
         {
             if let Err(error) = self.cleanup_nonce() {
                 first_error.get_or_insert(error);
@@ -284,12 +310,10 @@ impl AppleScriptProvider {
         }
         self.prepared = !self.applied_cookies.is_empty()
             || !self.applied_local_storage.is_empty()
-            || !self.applied_session_storage.is_empty()
             || self.nonce_key.is_some()
             || self.pending_nonce.is_some()
             || !self.pending_cookies.is_empty()
             || !self.pending_local_storage.is_empty()
-            || !self.pending_session_storage.is_empty()
             || self.uncertain_writes;
         if self.uncertain_writes {
             first_error.get_or_insert_with(|| anyhow!("JXA 写入结果不确定，可能仍有会话数据残留"));
@@ -324,9 +348,8 @@ impl AppleScriptProvider {
                 _ => bail!("JXA 待确认 nonce 身份已变化，拒绝清理"),
             }
         }
-        let has_pending = !self.pending_cookies.is_empty()
-            || !self.pending_local_storage.is_empty()
-            || !self.pending_session_storage.is_empty();
+        let has_pending =
+            !self.pending_cookies.is_empty() || !self.pending_local_storage.is_empty();
         if has_pending {
             if self.nonce_key.is_none() {
                 bail!("JXA 存在待确认写入但标签页身份未确认，拒绝清理");
@@ -334,8 +357,6 @@ impl AppleScriptProvider {
             self.applied_cookies.append(&mut self.pending_cookies);
             self.applied_local_storage
                 .append(&mut self.pending_local_storage);
-            self.applied_session_storage
-                .append(&mut self.pending_session_storage);
             self.uncertain_writes = false;
         } else if resolved_pending {
             self.uncertain_writes = false;
@@ -392,10 +413,6 @@ impl AppleScriptProvider {
                     self.pending_local_storage
                         .insert(key.clone(), value.clone());
                 }
-                "sessionStorage" => {
-                    self.pending_session_storage
-                        .insert(key.clone(), value.clone());
-                }
                 _ => unreachable!(),
             }
             let verified = self.run_page_js(&expression)?;
@@ -407,11 +424,6 @@ impl AppleScriptProvider {
                 "localStorage" => {
                     self.pending_local_storage.remove(key);
                     self.applied_local_storage
-                        .insert(key.clone(), value.clone());
-                }
-                "sessionStorage" => {
-                    self.pending_session_storage.remove(key);
-                    self.applied_session_storage
                         .insert(key.clone(), value.clone());
                 }
                 _ => unreachable!(),
@@ -586,7 +598,10 @@ impl AppleScriptProvider {
             std::thread::sleep(Duration::from_millis(20));
         }
         terminate_osascript(&mut child);
-        bail!("AppleScript 执行超时")
+        bail!(
+            "AppleScript 执行超时。页面存在未处理的模态弹窗（alert/confirm/prompt）会阻塞 \
+             JavaScript 执行直至超时，请先关闭页面上的弹窗后再重试"
+        )
     }
     fn effective_deadline(&self, maximum: Duration) -> Result<Instant> {
         let mut deadline = Instant::now() + maximum;

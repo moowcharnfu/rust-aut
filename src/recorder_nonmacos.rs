@@ -111,7 +111,7 @@ fn record_events(
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
         MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -197,7 +197,39 @@ fn record_events(
 
     unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
-            let button = match wparam.0 as u32 {
+            let message = wparam.0 as u32;
+            // wparam 高 16 位是有符号滚动量（i16），必须先按 i16 解读再扩展到 i32，
+            // 否则负值（向下/向左）会被当成很大的正数，方向反转且格数被钳到 100。
+            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
+            let wheel = match message {
+                WM_MOUSEWHEEL => Some(wheel_from_delta(delta, false)),
+                WM_MOUSEHWHEEL => Some(wheel_from_delta(delta, true)),
+                _ => None,
+            };
+            if let Some(wheel) = wheel {
+                let raw = RawEvent {
+                    at: Instant::now(),
+                    kind: RawKind::Scroll {
+                        direction: wheel.0,
+                        amount: wheel.1,
+                    },
+                };
+                SENDER.with(|slot| {
+                    if let Some(sender) = slot.borrow().as_ref() {
+                        DROPPED.with(|dropped| {
+                            if let Some(dropped) = dropped.borrow().as_ref() {
+                                STOP.with(|stop| {
+                                    if let Some(stop) = stop.borrow().as_ref() {
+                                        send_event(sender, dropped, stop, raw);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            let button = match message {
                 WM_LBUTTONDOWN => Some(MouseButton::Left),
                 WM_RBUTTONDOWN => Some(MouseButton::Right),
                 WM_MBUTTONDOWN => Some(MouseButton::Middle),
@@ -252,6 +284,23 @@ fn record_events(
         flags
     }
 
+    /// Windows 滚轮 delta（wparam 高 16 位有符号值）归一化为 (方向, 格数)，每格 120。
+    /// WM_MOUSEWHEEL 正值 = 滚轮远离用户 = 向上；WM_MOUSEHWHEEL 正值 = 向右。
+    fn wheel_from_delta(delta: i32, horizontal: bool) -> (&'static str, u32) {
+        let amount = ((delta.abs() / 120).max(1) as u32).clamp(1, 100);
+        if horizontal {
+            if delta > 0 {
+                ("right", amount)
+            } else {
+                ("left", amount)
+            }
+        } else if delta > 0 {
+            ("up", amount)
+        } else {
+            ("down", amount)
+        }
+    }
+
     fn map_windows_key(key: u32) -> u16 {
         match key {
             0x10 => 56,
@@ -272,6 +321,11 @@ fn record_events(
             0x27 => 124,
             0x28 => 125,
             0x2E => 117,
+            0x2D => 114,
+            0x14 => 113,
+            0x90 => 112,
+            // VK_SCROLL(0x91) 不映射：enigo Windows 只支持 Key::Scroll 而非
+            // Key::ScrollLock，映射成语义键会保存出无法回放的脚本；留作 RawKey 扫描码回放。
             0x70 => 122,
             0x71 => 120,
             0x72 => 99,
@@ -411,7 +465,7 @@ fn record_events(
                     stop.store(true, Ordering::SeqCst);
                     continue;
                 }
-                if is_x11_modifier(event.detail as u8) {
+                if is_linux_modifier(event.detail as u16) {
                     continue;
                 }
                 send_event(
@@ -421,7 +475,7 @@ fn record_events(
                     RawEvent {
                         at: Instant::now(),
                         kind: RawKind::Key {
-                            key_code: u16::MAX,
+                            key_code: event.detail as u16,
                             raw_code: Some(event.detail as u16),
                             flags,
                             chars: Zeroizing::new(String::new()),
@@ -430,6 +484,26 @@ fn record_events(
                 );
             }
             Event::XinputRawButtonPress(event) => {
+                // X11 滚轮按钮：4=上、5=下、6=左、7=右（X11 core button 编号），每次按下归一化为 1 格。
+                let wheel = match event.detail {
+                    4 => Some(("up", 1_u32)),
+                    5 => Some(("down", 1_u32)),
+                    6 => Some(("left", 1_u32)),
+                    7 => Some(("right", 1_u32)),
+                    _ => None,
+                };
+                if let Some((direction, amount)) = wheel {
+                    send_event(
+                        sender,
+                        dropped,
+                        stop,
+                        RawEvent {
+                            at: Instant::now(),
+                            kind: RawKind::Scroll { direction, amount },
+                        },
+                    );
+                    continue;
+                }
                 let button = match event.detail {
                     1 => MouseButton::Left,
                     2 => MouseButton::Middle,
@@ -488,21 +562,19 @@ fn linux_modifier_flags(state: x11rb::protocol::xproto::KeyButMask) -> u64 {
     if state.contains(x11rb::protocol::xproto::KeyButMask::CONTROL) {
         flags |= CONTROL;
     }
-    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD1) {
+    // MOD1（Alt）与 MOD5（ISO_Level3_Shift，即 AltGr）同映射到 OPTION 位：
+    // AltGr 布局下 AltGr 与 Alt 语义不同，但两者都需在回放时成对按下。
+    // 若两者同时按住（Alt+AltGr），OPTION 位只置一次，回放以一次 Alt 近似——
+    // 此类组合罕见，影响面可接受。
+    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD1)
+        || state.contains(x11rb::protocol::xproto::KeyButMask::MOD5)
+    {
         flags |= OPTION;
     }
     if state.contains(x11rb::protocol::xproto::KeyButMask::MOD4) {
         flags |= COMMAND;
     }
     flags
-}
-
-#[cfg(target_os = "linux")]
-fn is_x11_modifier(key: u8) -> bool {
-    matches!(
-        key,
-        37 | 50 | 64 | 105 | 108 | 133 | 134 | 203 | 205 | 206 | 207 | 208
-    )
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

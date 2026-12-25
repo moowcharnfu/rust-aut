@@ -17,6 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 
+thread_local! {
+    static AUTOMATION: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+}
+
 unsafe fn pid_for_element(raw: &IUIAutomationElement, fallback: i32) -> i32 {
     raw.CurrentProcessId()
         .ok()
@@ -119,16 +123,25 @@ fn ensure_com() -> Result<(), AXError> {
 
 fn automation() -> Result<IUIAutomation, AXError> {
     ensure_com()?;
-    let uia: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(AXError::from)?;
-    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
-        unsafe {
-            let _ = uia2.SetConnectionTimeout(500);
-            let _ = uia2.SetTransactionTimeout(500);
+    // thread_local 缓存 IUIAutomation 实例：UIA 是单例服务，每次
+    // CoCreateInstance 产生代理对象开销，高频查询下累积明显。
+    // MTA 模式下 IUIAutomation 可跨调用复用，无需每次新建。
+    AUTOMATION.with(|slot| {
+        if let Some(uia) = slot.borrow().as_ref() {
+            return Ok(uia.clone());
         }
-    }
-    Ok(uia)
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .map_err(AXError::from)?;
+        if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+            unsafe {
+                let _ = uia2.SetConnectionTimeout(500);
+                let _ = uia2.SetTransactionTimeout(500);
+            }
+        }
+        *slot.borrow_mut() = Some(uia.clone());
+        Ok(uia)
+    })
 }
 
 fn pid_for_hwnd(hwnd: HWND) -> i32 {
@@ -252,6 +265,20 @@ impl AXElement {
     }
 
     pub fn set_timeout(&self, _seconds: f64) -> Result<(), AXError> {
+        let seconds = _seconds.max(0.0);
+        if seconds.is_finite() {
+            let millis = (seconds * 1000.0).min(u32::MAX as f64) as u32;
+            AUTOMATION.with(|slot| {
+                if let Some(uia) = slot.borrow().as_ref() {
+                    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                        unsafe {
+                            let _ = uia2.SetConnectionTimeout(millis);
+                            let _ = uia2.SetTransactionTimeout(millis);
+                        }
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -379,45 +406,44 @@ impl AXElement {
 
     pub fn action_names(&self) -> Result<Vec<String>, AXError> {
         let mut actions = Vec::new();
+        let mut has_press = false;
         if unsafe {
             self.raw
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 .is_ok()
         } {
             actions.push("AXPress".to_owned());
+            has_press = true;
         }
         if unsafe {
             self.raw
                 .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 .is_ok()
         } {
-            actions.push("AXPress".to_owned());
+            if !has_press {
+                actions.push("AXPress".to_owned());
+            }
         }
-        if unsafe {
-            self.raw
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .is_ok()
-        } {
-            actions.push("AXSetValue".to_owned());
-        }
+        // 值设置需要目标值参数，perform_action 接口无法承载，故不暴露 AXSetValue。
         Ok(actions)
     }
 
     pub fn perform_action(&self, action: &str) -> Result<(), AXError> {
-        if action != "AXPress" {
-            return Err(AXError::ActionUnsupported(action.to_owned()));
-        }
         if let Ok(pattern) = unsafe {
             self.raw
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         } {
-            return unsafe { pattern.Invoke() }.map_err(Into::into);
+            if action == "AXPress" {
+                return unsafe { pattern.Invoke() }.map_err(Into::into);
+            }
         }
         if let Ok(pattern) = unsafe {
             self.raw
                 .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
         } {
-            return unsafe { pattern.Toggle() }.map_err(Into::into);
+            if action == "AXPress" {
+                return unsafe { pattern.Toggle() }.map_err(Into::into);
+            }
         }
         Err(AXError::ActionUnsupported(action.to_owned()))
     }

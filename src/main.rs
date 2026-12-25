@@ -133,6 +133,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    util::init_logger();
     util::install_interrupt_handler()?;
     let cli = Cli::parse();
     match cli.command {
@@ -192,19 +193,64 @@ fn inspect(x: Option<f64>, y: Option<f64>) -> Result<()> {
 fn record(output: PathBuf, name: Option<String>, max_seconds: Option<u64>) -> Result<()> {
     permissions::ensure_ax_trusted()?;
     permissions::ensure_recording_permissions()?;
-    println!("开始录制：点击目标应用并执行操作，按 Ctrl+C 或 ESC 停止（达到时限也会停止）。");
-    let script = recorder::record(name, max_seconds)?;
-    script.save(&output)?;
-    println!(
-        "已保存 {} 个步骤到 {}",
-        script.steps.len(),
-        output.display()
-    );
-    println!("提示：脚本可能包含敏感输入，请勿提交到版本库。");
-    if script.steps.is_empty() {
-        println!("警告：没有录制到任何操作。");
+    // 多实例并发录制会互相干扰全局事件钩子（CGEventTap/SetWindowsHookEx/
+    // XInput2 均为进程级全局钩子），通过内核级文件锁拒绝并发录制。
+    // 使用 File::try_lock（Rust 1.89 稳定）：持锁进程崩溃或被强杀时锁由内核
+    // 自动释放，不会像 create_new 锁文件那样残留导致后续录制永久被拒。
+    // 锁文件按当前用户区分：同用户多个进程仍共享同一锁（全局事件钩子互扰需
+    // 跨进程互斥），不同用户互不影响，避免多用户共享 /tmp 时被其他用户预先
+    // 创建同名锁文件而拒绝本用户录制。内核文件锁语义不变。
+    let lock_name = {
+        #[cfg(unix)]
+        {
+            format!("rust-aut-record-{}.lock", unsafe { libc::geteuid() })
+        }
+        #[cfg(not(unix))]
+        {
+            format!(
+                "rust-aut-record-{}.lock",
+                std::env::var("USERNAME").unwrap_or_else(|_| format!("{}", std::process::id()))
+            )
+        }
+    };
+    let lock_path = std::env::temp_dir().join(lock_name);
+    let _lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("打开录制锁文件失败：{}", lock_path.display()))?;
+    match _lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!(
+                "已有另一个录制进程在运行（锁文件 {}），请等待其结束后再开始",
+                lock_path.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("获取录制锁失败：{}", lock_path.display()));
+        }
     }
-    Ok(())
+    println!("开始录制：点击目标应用并执行操作，按 Ctrl+C 或 ESC 停止（达到时限也会停止）。");
+    let result = (|| -> Result<()> {
+        let script = recorder::record(name, max_seconds)?;
+        script.save(&output)?;
+        println!(
+            "已保存 {} 个步骤到 {}",
+            script.steps.len(),
+            output.display()
+        );
+        println!("提示：脚本可能包含敏感输入，请勿提交到版本库。");
+        if script.steps.is_empty() {
+            println!("警告：没有录制到任何操作。");
+        }
+        Ok(())
+    })();
+    // 锁随 File 句柄在函数返回时由内核自动释放；不删除锁文件，避免与下一持锁者
+    // 重建 inode 造成双持锁竞态。
+    result
 }
 
 fn replay(

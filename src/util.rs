@@ -5,6 +5,31 @@ use anyhow::{bail, Result};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{}] {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
+/// 初始化全局日志器：把 log 宏的 warn/error 输出到 stderr。
+/// 未初始化时 log::warn! 是静默空操作，会导致诊断信息丢失；重复调用安全。
+pub fn init_logger() {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+}
+
 pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

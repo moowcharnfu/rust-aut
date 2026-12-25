@@ -119,37 +119,51 @@ where
     F: FnOnce(AccessibilityConnection) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    CONNECTION.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
-                runtime()
-                    .block_on(async move {
-                        tokio::time::timeout(timeout, AccessibilityConnection::new()).await
-                    })
-                    .map_err(|_| {
-                        E::from(atspi::AtspiError::IO(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "AT-SPI connection timed out",
-                        )))
-                    })?
-                    .map_err(E::from)?,
-            );
-        }
-        let connection = slot
-            .as_ref()
-            .expect("AT-SPI connection initialized")
-            .clone();
-        let result = runtime()
-            .block_on(async move { tokio::time::timeout(timeout, operation(connection)).await })
-            .map_err(|_| {
-                E::from(atspi::AtspiError::IO(std::io::Error::new(
+    let (result, timed_out) = CONNECTION.with(|slot| -> (Result<T, E>, bool) {
+        let connection = {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                match runtime().block_on(async move {
+                    tokio::time::timeout(timeout, AccessibilityConnection::new()).await
+                }) {
+                    Ok(Ok(connection)) => *slot = Some(connection),
+                    Ok(Err(error)) => return (Err(E::from(error)), false),
+                    Err(_) => {
+                        return (
+                            Err(E::from(atspi::AtspiError::IO(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "AT-SPI connection timed out",
+                            )))),
+                            false,
+                        );
+                    }
+                }
+            }
+            slot.as_ref()
+                .expect("AT-SPI connection initialized")
+                .clone()
+        };
+        let outcome = runtime()
+            .block_on(async move { tokio::time::timeout(timeout, operation(connection)).await });
+        match outcome {
+            Ok(result) => (result, false),
+            Err(_) => (
+                Err(E::from(atspi::AtspiError::IO(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "AT-SPI operation timed out",
-                )))
-            })?;
-        result
-    })
+                )))),
+                true,
+            ),
+        }
+    });
+    // 仅超时视为连接可能已失效（如 registry 重启）：在 RefCell 借用已释放后重置
+    // 当前线程连接，下次调用重建；普通节点级错误不重连，避免遍历中频繁握手。
+    if timed_out {
+        CONNECTION.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+    result
 }
 
 fn stale_atspi(error: &atspi::AtspiError) -> bool {
@@ -218,13 +232,20 @@ async fn pid_for_object(
     Ok(proxy.get_connection_unix_process_id(unique).await? as i32)
 }
 
-async fn find_focused(
+/// 焦点元素 DFS 的节点预算：大页面（如 Chromium 万节点树）逐节点查询
+/// get_state+get_children（各一次 D-Bus 调用）会打满 2s 操作超时并触发连接
+/// 重置，反而在最需要焦点守卫的场景下失效。超预算时返回 None，调用方按
+/// "焦点查询不可用" 降级（PID 校验仍生效），不影响正确性。
+const FOCUS_SEARCH_NODE_BUDGET: usize = 2_048;
+
+async fn find_focused_inner(
     connection: &AccessibilityConnection,
     object: &ObjectRefOwned,
     pid: i32,
     depth: usize,
+    budget: &mut usize,
 ) -> atspi::Result<Option<AXElement>> {
-    if depth > 64 {
+    if depth > 64 || *budget == 0 {
         return Ok(None);
     }
     let node = accessible(connection, object).await?;
@@ -234,11 +255,20 @@ async fn find_focused(
             pid,
         }));
     }
+    *budget -= 1;
     for child in node.get_children().await? {
         if child.is_null() {
             continue;
         }
-        match Box::pin(find_focused(connection, &child, pid, depth + 1)).await {
+        match Box::pin(find_focused_inner(
+            connection,
+            &child,
+            pid,
+            depth + 1,
+            budget,
+        ))
+        .await
+        {
             Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) => {}
             Err(error) if stale_atspi(&error) => continue,
@@ -246,6 +276,16 @@ async fn find_focused(
         }
     }
     Ok(None)
+}
+
+async fn find_focused(
+    connection: &AccessibilityConnection,
+    object: &ObjectRefOwned,
+    pid: i32,
+    depth: usize,
+) -> atspi::Result<Option<AXElement>> {
+    let mut budget = FOCUS_SEARCH_NODE_BUDGET;
+    find_focused_inner(connection, object, pid, depth, &mut budget).await
 }
 
 async fn object_contains_point(
@@ -543,6 +583,15 @@ impl AXElement {
                     }
                     "AXTitle" | "AXName" => Some(node.name().await?),
                     "AXDescription" | "AXHelp" => Some(node.description().await?),
+                    // AT-SPI 无独立的 identifier/domIdentifier 属性：用 name 兜底会
+                    // 使同一个 name 在 title/identifier/domIdentifier 三处重复硬过滤
+                    // 与加分（score 中 identifier+5、dom_identifier+5、title+3 实为
+                    // 同一值的三重计数，权重失真，且跨窗口同名元素无法区分）。
+                    // 因此对这两个字段返回无值，匹配由 role/title/path 承担，与
+                    // macOS/Windows 的稳定标识语义保持正交，避免跨平台脚本复用歧义。
+                    "AXIdentifier" | "AXDOMIdentifier" => None,
+                    // AT-SPI 无独立 placeholder 属性，用 description 兜底。
+                    "AXPlaceholderValue" => Some(node.description().await?),
                     "AXWindowTitle" => {
                         let mut current_ref = object.clone();
                         for _ in 0..32 {

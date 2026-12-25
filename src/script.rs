@@ -9,7 +9,28 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+/// 将脚本 JSON 值从旧版本迁移到当前版本。
+/// 当前仅 v1，无历史版本迁移；未来版本升级时在此追加迁移步骤，
+/// 避免旧脚本被直接拒绝。迁移函数为纯数据转换，无系统副作用。
+fn migrate_script_value(
+    mut value: serde_json::Value,
+    from_version: u32,
+) -> Result<serde_json::Value> {
+    let mut version = from_version;
+    while version < SCRIPT_VERSION {
+        version += 1;
+        value
+            .as_object_mut()
+            .context("脚本版本迁移失败：脚本 JSON 不是对象")?
+            .insert("version".to_string(), serde_json::Value::from(version));
+    }
+    Ok(value)
+}
+
 pub const SCRIPT_VERSION: u32 = 1;
+/// 当前支持的最低脚本版本。低于此版本的脚本将被拒绝并提示需要迁移工具。
+pub const MIN_SUPPORTED_VERSION: u32 = 1;
+
 pub const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_STEPS: usize = 10_000;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -20,6 +41,7 @@ const MAX_WINDOW_COORDINATE: f64 = 1_000_000.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct Script {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +55,7 @@ pub struct Script {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub action: Action,
     #[serde(default, alias = "delay_ms")]
@@ -45,6 +68,7 @@ pub struct Step {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+#[serde(deny_unknown_fields)]
 pub enum Action {
     Launch {
         app: AppRef,
@@ -82,6 +106,16 @@ pub enum Action {
     Wait {
         ms: u64,
     },
+    Scroll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        #[serde(default = "default_scroll_amount", alias = "amount")]
+        amount: u32,
+    },
+    Drag {
+        from: [f64; 2],
+        to: [f64; 2],
+    },
     Assert {
         target: Target,
         #[serde(default = "default_true")]
@@ -95,6 +129,7 @@ pub enum Action {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRef>,
@@ -151,6 +186,7 @@ pub struct WindowFrame {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct AppRef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "pid")]
@@ -210,8 +246,23 @@ impl Script {
         let value: serde_json::Value = serde_json::from_slice(&data)
             .with_context(|| format!("解析脚本失败: {}", path.display()))?;
         if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) {
-            if version != u64::from(SCRIPT_VERSION) {
-                bail!("不支持的脚本版本 {}，当前支持 {}", version, SCRIPT_VERSION);
+            if version < u64::from(MIN_SUPPORTED_VERSION) {
+                bail!(
+                    "脚本版本 {} 过低，最低支持 {}，需要使用迁移工具升级",
+                    version,
+                    MIN_SUPPORTED_VERSION
+                );
+            }
+            if version > u64::from(SCRIPT_VERSION) {
+                bail!(
+                    "脚本版本 {} 过高，当前支持 {}，请升级 rust-aut",
+                    version,
+                    SCRIPT_VERSION
+                );
+            }
+            if version < u64::from(SCRIPT_VERSION) {
+                value = migrate_script_value(value, version as u32)
+                    .with_context(|| format!("脚本版本 {} 迁移失败", version))?;
             }
         }
         let script: Self = serde_json::from_value(value)
@@ -221,10 +272,11 @@ impl Script {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.version != SCRIPT_VERSION {
+        if self.version < MIN_SUPPORTED_VERSION || self.version > SCRIPT_VERSION {
             bail!(
-                "不支持的脚本版本 {}，当前支持 {}",
+                "不支持的脚本版本 {}，支持范围 {} 至 {}",
                 self.version,
+                MIN_SUPPORTED_VERSION,
                 SCRIPT_VERSION
             );
         }
@@ -247,7 +299,11 @@ impl Script {
                 Action::Launch { .. } | Action::Click { .. } | Action::TypeSecret { .. } => {
                     anchored = true;
                 }
-                Action::TypeText { .. } | Action::Key { .. } | Action::RawKey { .. }
+                Action::TypeText { .. }
+                | Action::Key { .. }
+                | Action::RawKey { .. }
+                | Action::Drag { .. }
+                | Action::Scroll { .. }
                     if !anchored =>
                 {
                     bail!("步骤 {} 的输入动作缺少目标应用锚点", index + 1);
@@ -265,8 +321,8 @@ impl Script {
             match &step.action {
                 Action::Launch { app, wait_ms } => {
                     validate_app_ref(app).with_context(|| format!("步骤 {number}"))?;
-                    crate::app::launch_target(app)
-                        .with_context(|| format!("步骤 {number} 的 launch 应用无效"))?;
+                    validate_launch_ref_format(app)
+                        .with_context(|| format!("步骤 {number} 的 launch 应用格式无效"))?;
                     if *wait_ms > MAX_DELAY_MS {
                         bail!("步骤 {number} 的 launch waitMs 超过上限 {MAX_DELAY_MS}");
                     }
@@ -275,6 +331,7 @@ impl Script {
                 Action::Click {
                     target,
                     click_count,
+                    button,
                     modifiers,
                     ..
                 } => {
@@ -283,6 +340,24 @@ impl Script {
                     }
                     validate_modifiers(modifiers).with_context(|| format!("步骤 {number}"))?;
                     validate_target(target).with_context(|| format!("步骤 {number}"))?;
+                    let press_duration = 50_u64;
+                    let interval = 60_u64;
+                    let pointer_wait = if *click_count == 1
+                        && modifiers.is_empty()
+                        && matches!(button, MouseButton::Left)
+                    {
+                        0
+                    } else {
+                        50
+                    };
+                    total_delay = total_delay.saturating_add(
+                        u64::from(*click_count)
+                            .saturating_mul(press_duration)
+                            .saturating_add(
+                                u64::from(click_count.saturating_sub(1)).saturating_mul(interval),
+                            )
+                            .saturating_add(pointer_wait),
+                    );
                 }
                 Action::TypeText { text } => {
                     if text.len() > MAX_TEXT_BYTES {
@@ -337,6 +412,28 @@ impl Script {
                         bail!("步骤 {number} 的等待时间超过上限 {MAX_DELAY_MS}");
                     }
                     total_delay = total_delay.saturating_add(*ms);
+                }
+                Action::Scroll { direction, amount } => {
+                    if let Some(dir) = direction {
+                        if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
+                            bail!("步骤 {number} 的 scroll 方向无效: {dir}");
+                        }
+                    }
+                    if *amount == 0 || *amount > 100 {
+                        bail!("步骤 {number} 的 scroll amount 必须在 1 到 100 之间");
+                    }
+                }
+                Action::Drag { from, to } => {
+                    for (label, point) in [("from", from), ("to", to)] {
+                        if !point
+                            .iter()
+                            .all(|value| value.is_finite() && value.abs() <= MAX_WINDOW_COORDINATE)
+                        {
+                            bail!(
+                                "步骤 {number} 的 drag {label} 坐标必须是有限数值且不超过 {MAX_WINDOW_COORDINATE}"
+                            );
+                        }
+                    }
                 }
                 Action::Assert {
                     target,
@@ -540,6 +637,35 @@ fn validate_app_ref(app: &AppRef) -> Result<()> {
     Ok(())
 }
 
+/// 纯字符串格式校验 Launch 应用引用，不触发任何系统查询。
+/// 与 validate_app_ref 区分：本函数校验 bundle_id 字符集，保证脚本在任何
+/// 时刻、任何机器上校验结果一致（纯函数，无副作用）。
+/// macOS 的 bundle_id 是反向域名（alphanumeric/.-_），非 macOS 平台录制时
+/// bundle_id = 可执行文件绝对路径，因此按平台放宽字符集；路径合法性仍由
+/// 回放期 launch_target 的绝对路径/运行中匹配校验保证。
+fn validate_launch_ref_format(app: &AppRef) -> Result<()> {
+    validate_app_ref(app)?;
+    if let Some(bundle_id) = app.bundle_id.as_deref() {
+        let allowed = match std::env::consts::OS {
+            "macos" => |character: char| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '/')
+            },
+            // Windows/Linux 录制产物的 bundle_id 是可执行路径：允许 \ : 空格
+            _ => |character: char| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '.' | '-' | '_' | '/' | '\\' | ':' | ' ')
+            },
+        };
+        if bundle_id.contains('\0') || !bundle_id.chars().all(allowed) {
+            bail!("app.bundleId 字符集无效");
+        }
+    }
+    if app.name.contains('\0') || app.name.contains('/') || app.name.contains('\\') {
+        bail!("app.name 字符集无效");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn restrict_windows_acl(path: &Path) -> Result<()> {
     let user = std::env::var("USERNAME")
@@ -548,9 +674,7 @@ fn restrict_windows_acl(path: &Path) -> Result<()> {
     let executable = std::path::PathBuf::from(system_root)
         .join("System32")
         .join("icacls.exe");
-    let mut command = std::process::Command::new(executable);
-    crate::session::sanitize_browser_command(&mut command);
-    let mut child = command
+    let mut child = std::process::Command::new(executable)
         .arg(path)
         .arg("/inheritance:r")
         .arg("/grant:r")
@@ -585,6 +709,10 @@ fn default_launch_wait() -> u64 {
 
 fn default_click_count() -> u32 {
     1
+}
+
+fn default_scroll_amount() -> u32 {
+    3
 }
 
 fn default_true() -> bool {
@@ -1077,7 +1205,7 @@ mod tests {
         )
         .unwrap();
         let error = Script::load(&path).unwrap_err();
-        assert!(error.to_string().contains("不支持的脚本版本 2"));
+        assert!(error.to_string().contains("脚本版本 2 过高"));
     }
 
     #[test]

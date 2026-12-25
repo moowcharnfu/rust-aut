@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchSemaphore, DispatchTime};
-use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 
@@ -17,11 +17,6 @@ const REQUEST_CLOSED: u8 = 3;
 
 type InputOperation = Box<dyn FnOnce(&mut MainInputInner) -> Result<()> + Send>;
 
-/// 全局停止请求：置位后所有排队中的输入请求立即作废，
-/// 正在执行的系统输入调用返回后不再发起新请求。
-/// GUI 停止按钮走这里，避免“stop 命令与输入执行抢同一个主线程”时停止失效。
-static MAIN_QUEUE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
 struct InputRequest {
     operation: InputOperation,
     completion: DispatchRetained<DispatchSemaphore>,
@@ -32,6 +27,7 @@ struct InputRequest {
 struct MainInputState {
     inner: Mutex<MainInputInner>,
     failed: AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
 struct MainInputInner {
@@ -47,13 +43,13 @@ pub struct ReplayInput {
 
 impl ReplayInput {
     pub fn new(stop: Arc<AtomicBool>, deadline: Instant) -> Result<Self> {
-        MAIN_QUEUE_STOP_REQUESTED.store(false, Ordering::SeqCst);
         let state = Arc::new(MainInputState {
             inner: Mutex::new(MainInputInner {
                 input: None,
                 requests: VecDeque::new(),
             }),
             failed: AtomicBool::new(false),
+            stop: Arc::clone(&stop),
         });
         let session = Self {
             state: Arc::clone(&state),
@@ -115,12 +111,23 @@ impl ReplayInput {
         }))
     }
 
+    pub fn scroll(&self, amount: i32, axis: Axis) -> Result<()> {
+        self.execute(Box::new(move |input| {
+            input
+                .input
+                .as_mut()
+                .expect("input session is initialized")
+                .scroll(amount, axis)
+                .map_err(|error| anyhow!("滚动模拟失败: {error}"))
+        }))
+    }
+
     pub fn warp_cursor(&self, x: i32, y: i32) -> Result<()> {
         self.execute(Box::new(move |_| crate::input::warp_cursor(x, y)))
     }
 
     fn execute(&self, operation: InputOperation) -> Result<()> {
-        if MAIN_QUEUE_STOP_REQUESTED.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) {
             bail!("已请求停止输入");
         }
         self.check_progress()?;
@@ -157,7 +164,7 @@ impl ReplayInput {
         let state = Arc::clone(&self.state);
         DispatchQueue::main().exec_async(move || drain_requests(&state));
 
-        let result = wait_for_completion(&completion, receiver, &status, timeout);
+        let result = wait_for_completion(&completion, receiver, &status, timeout, &self.stop);
         if result.is_err() {
             self.state.failed.store(true, Ordering::Release);
             // 超时意味着主队列可能已停摆，把清理再投回主队列只会继续滞留。
@@ -214,13 +221,19 @@ impl ReplayInput {
     }
 }
 
-/// 供 GUI 停止按钮调用：非阻塞，不依赖主线程可用性。
-pub fn request_stop() {
-    MAIN_QUEUE_STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
 impl Drop for ReplayInput {
     fn drop(&mut self) {
+        // 先在当前线程同步释放：标记 failed 后直接清空请求队列与 Enigo。
+        // 这样即使主线程已停摆（超时/panic），资源也能在本线程释放，不依赖
+        // 主队列可用性。failed 置位后主队列不会再执行这些请求，接管所有权
+        // 是安全的（与 execute 超时路径同款逻辑）。
+        self.state.failed.store(true, Ordering::Release);
+        if let Ok(mut inner) = self.state.inner.lock() {
+            inner.requests.clear();
+            inner.input = None;
+        }
+        // 兜底：若主线程仍可用，再派发一次 close_state 确保完整清理。
+        // 同步释放已覆盖主线程停摆场景，此处为冗余安全网，不阻塞 Drop。
         let state = Arc::clone(&self.state);
         DispatchQueue::main().exec_async(move || close_state(&state));
     }
@@ -231,12 +244,13 @@ fn wait_for_completion(
     receiver: mpsc::Receiver<Result<()>>,
     status: &AtomicU8,
     timeout: DispatchTime,
+    stop: &AtomicBool,
 ) -> Result<()> {
     if completion.try_acquire(timeout).is_ok() {
         return receiver.recv().context("macOS 主线程输入结果丢失")?;
     }
     // 排队等待期间收到停止请求：请求作废，worker 立即返回，不再等主线程。
-    if MAIN_QUEUE_STOP_REQUESTED.load(Ordering::Acquire)
+    if stop.load(Ordering::Acquire)
         && status
             .compare_exchange(
                 REQUEST_PENDING,
@@ -264,7 +278,7 @@ fn wait_for_completion(
 
 fn drain_requests(state: &Arc<MainInputState>) {
     loop {
-        if MAIN_QUEUE_STOP_REQUESTED.load(Ordering::Acquire) {
+        if state.stop.load(Ordering::Acquire) {
             close_state(state);
             return;
         }
@@ -361,6 +375,7 @@ mod tests {
                 requests: VecDeque::new(),
             }),
             failed: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -493,31 +508,29 @@ mod tests {
 
     #[test]
     fn stop_request_cancels_pending_drain_and_rejects_new_input() {
-        MAIN_QUEUE_STOP_REQUESTED.store(false, Ordering::SeqCst);
         let state = test_state();
+        state.stop.store(false, Ordering::SeqCst);
         let (request, receiver) = test_request(Box::new(|_| panic!("must not run after stop")));
         state.inner.lock().unwrap().requests.push_back(request);
-        request_stop();
+        state.stop.store(true, Ordering::SeqCst);
         drain_requests(&state);
         assert!(state.inner.lock().unwrap().requests.is_empty());
         assert!(receiver.try_recv().is_err());
-        MAIN_QUEUE_STOP_REQUESTED.store(false, Ordering::SeqCst);
     }
 
     #[test]
     fn stop_request_flips_pending_wait_into_error() {
-        MAIN_QUEUE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(true));
         let completion = DispatchSemaphore::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         let status = AtomicU8::new(REQUEST_PENDING);
-        let error =
-            wait_for_completion(&completion, receiver, &status, DispatchTime::NOW).unwrap_err();
+        let error = wait_for_completion(&completion, receiver, &status, DispatchTime::NOW, &stop)
+            .unwrap_err();
         assert!(error.to_string().contains("停止"));
         assert_eq!(status.load(Ordering::Acquire), REQUEST_EXPIRED);
         assert!(matches!(
             sender.try_send(Ok(())),
             Err(TrySendError::Disconnected(_))
         ));
-        MAIN_QUEUE_STOP_REQUESTED.store(false, Ordering::SeqCst);
     }
 }

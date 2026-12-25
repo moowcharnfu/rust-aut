@@ -154,18 +154,30 @@ fn activate_with_timeout(
     }
     let (sender, receiver) = mpsc::sync_channel(1);
     let activation_deadline = Instant::now() + timeout;
-    let worker_stop = Arc::clone(&stop);
+    // 激活 worker 用独立取消标志，避免把"激活超时"与"回放停止"混用同一标志：
+    // 置位独立标志只会让 activate_now 提前退出，不影响回放级 stop，后续
+    // check_progress 报错时仍报告真实的超时原因而非"用户中断"。
+    let activation_cancel = Arc::new(AtomicBool::new(false));
     DispatchQueue::main().exec_async(move || {
         let remaining = activation_deadline.saturating_duration_since(Instant::now());
         let result = if remaining.is_zero() {
             Err(anyhow::anyhow!("主线程激活任务已过期"))
         } else {
-            activate_now(pid, remaining, &worker_stop, deadline)
+            activate_now(pid, remaining, &activation_cancel, deadline)
         };
         let _ = sender.send(result);
     });
     let wait = (timeout + Duration::from_secs(1)).min(super::remaining_budget(deadline)?);
-    let result = receiver.recv_timeout(wait).context("主线程激活应用超时")?;
+    let result = match receiver.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(_) => {
+            // 超时后主线程继续回放，但主队列 worker 可能仍在执行。
+            // 置位独立取消标志让 activate_now 检测到后尽早退出，
+            // 消除两个执行流同时操作激活状态的竞态窗口。
+            activation_cancel.store(true, Ordering::SeqCst);
+            return Err(anyhow::anyhow!("主线程激活应用超时"));
+        }
+    };
     super::check_progress(&stop, deadline)?;
     result
 }

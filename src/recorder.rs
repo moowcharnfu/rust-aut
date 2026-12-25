@@ -2,9 +2,9 @@ use std::collections::{hash_map::DefaultHasher, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicPtr, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -85,6 +85,16 @@ extern "C" {
     );
 }
 
+/// CGEventTap 的 mach 端口：回调与 RunLoop 同线程，在 add_source 前写入、
+/// 回调内读取，用于 Tap 被系统禁用后的重启用。不用回调首参 proxy 重启用——
+/// CGEventTapProxy 与 CGEventTapCreate 返回的 CFMachPortRef 是两个 typedef，
+/// Apple 文档只承诺 proxy 可传给 CGEventTapPostEvent，用 tap 自身的端口句柄
+/// 重启用是 CGEventTapEnable 的标准用法，类型契约明确。
+#[cfg(target_os = "macos")]
+thread_local! {
+    static TAP_PORT: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
 #[derive(Debug)]
 enum RawKind {
     Mouse {
@@ -98,6 +108,12 @@ enum RawKind {
         raw_code: Option<u16>,
         flags: u64,
         chars: Zeroizing<String>,
+    },
+    /// 滚轮事件：direction 为归一化方向，amount 为归一化格数（1..=100）。
+    /// 各平台捕获侧负责换算，录制侧只做同方向合并。
+    Scroll {
+        direction: &'static str,
+        amount: u32,
     },
     #[cfg(any(target_os = "macos", test))]
     Drag,
@@ -187,7 +203,10 @@ impl FocusTracker {
                         history
                             .retain(|sample| at.duration_since(sample.at) < Duration::from_secs(2));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    // 焦点采样间隔 20ms：macOS 单次采样轻量，20ms 仍足够响应焦点变化；
+                    // Linux 单次采样触发 AT-SPI 全树 DFS（D-Bus 遍历），降频后开销减半，
+                    // 长时空闲录制下 CPU/D-Bus 占用显著降低。
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             }));
             if result.is_err() {
@@ -385,6 +404,10 @@ struct ScriptBuilder {
     warned_secure: bool,
     warned_unsupported: bool,
     seen_apps: HashSet<String>,
+    /// 滚轮缓冲：连续同方向滚轮合并为一个 Scroll 步骤，避免一次滚动产生大量步骤。
+    scroll_direction: Option<&'static str>,
+    scroll_amount: u32,
+    scroll_at: Option<Instant>,
     #[cfg(test)]
     skip_secure_check: bool,
     #[cfg(test)]
@@ -395,6 +418,10 @@ impl ScriptBuilder {
     fn accept(&mut self, event: RawEvent) -> Result<()> {
         if event.at.elapsed() > Duration::from_secs(2) {
             bail!("录制事件已过期，拒绝写入可能错位的脚本");
+        }
+        // 非滚轮事件到达意味着一次滚动结束，先落盘滚轮缓冲再处理当前事件。
+        if !matches!(event.kind, RawKind::Scroll { .. }) {
+            self.flush_scroll()?;
         }
         match event.kind {
             RawKind::Mouse {
@@ -477,8 +504,17 @@ impl ScriptBuilder {
                                 eprintln!("警告：点击目标解析重试 ({x:.1}, {y:.1})：{error:#}");
                             }
                             if Instant::now() >= deadline {
-                                return Err(error)
-                                    .context(format!("读取点击目标失败 ({x:.1}, {y:.1})"));
+                                // 目标解析失败多属可自愈瞬态（Chromium 收到 AX 查询才
+                                // 建树，冷启动可能超 2s）。终止整场录制并丢弃此前全部步骤
+                                // 代价过大：改为跳过该次点击，保留已录步骤，并提示用户
+                                // 该步未入库，可重新录制该步骤。
+                                eprintln!(
+                                    "警告：点击目标 ({x:.1}, {y:.1}) 解析超时，已跳过该次点击，保留此前录制的步骤。"
+                                );
+                                self.flush_text()?;
+                                self.last_click = None;
+                                self.secure_identity = None;
+                                return Ok(());
                             }
                             thread::sleep(Duration::from_millis(50));
                         }
@@ -564,11 +600,53 @@ impl ScriptBuilder {
                 self.last_click = None;
                 self.accept_key(key_code, raw_code, flags, chars, event.at)?;
             }
+            RawKind::Scroll { direction, amount } => {
+                // 滚动打断打字：先落盘已输入文本，保证步骤时间顺序正确。
+                self.flush_text()?;
+                // 滚动使两次点击不连续，清空双击判定快照，避免误并双击。
+                self.last_click = None;
+                match self.scroll_direction {
+                    Some(existing) if existing == direction => {
+                        let merged = self.scroll_amount.saturating_add(amount);
+                        if merged > 100 && self.scroll_amount < 100 {
+                            eprintln!(
+                                "警告：滚轮累积量超过 100 格上限，多余量被截断；请分段滚动或缩小单次幅度"
+                            );
+                        }
+                        self.scroll_amount = merged.min(100);
+                    }
+                    _ => {
+                        self.flush_scroll()?;
+                        self.scroll_direction = Some(direction);
+                        self.scroll_amount = amount;
+                        self.scroll_at = Some(event.at);
+                    }
+                }
+            }
             #[cfg(any(target_os = "macos", test))]
             RawKind::Drag => {
                 self.last_click = None;
                 self.secure_identity = None;
             }
+        }
+        Ok(())
+    }
+
+    /// 将累积的滚轮缓冲写入脚本；无缓冲时直接返回。
+    fn flush_scroll(&mut self) -> Result<()> {
+        if let (Some(direction), Some(at)) = (self.scroll_direction, self.scroll_at) {
+            if self.scroll_amount > 0 {
+                self.push_action(
+                    Action::Scroll {
+                        direction: Some(direction.to_string()),
+                        amount: self.scroll_amount,
+                    },
+                    at,
+                )?;
+            }
+            self.scroll_direction = None;
+            self.scroll_amount = 0;
+            self.scroll_at = None;
         }
         Ok(())
     }
@@ -604,11 +682,19 @@ impl ScriptBuilder {
         chars: Zeroizing<String>,
         at: Instant,
     ) -> Result<()> {
-        if is_modifier(key_code) {
+        #[cfg(target_os = "linux")]
+        let is_mod = is_linux_modifier(key_code);
+        #[cfg(not(target_os = "linux"))]
+        let is_mod = is_modifier(key_code);
+        if is_mod {
             return Ok(());
         }
         let modifiers = modifiers_from_flags(flags);
-        if let Some(key) = special_key(key_code) {
+        #[cfg(target_os = "linux")]
+        let key = linux_special_key(key_code);
+        #[cfg(not(target_os = "linux"))]
+        let key = special_key(key_code);
+        if let Some(key) = key {
             if !self.missing_secret_placeholder {
                 self.suppress_text = false;
                 self.suppressed_identity = None;
@@ -679,18 +765,11 @@ impl ScriptBuilder {
             }
             return Ok(());
         }
-        let shortcut = flags & (COMMAND | CONTROL | OPTION) != 0;
-        if shortcut {
-            self.push_action(
-                Action::RawKey {
-                    key_code: raw_code.unwrap_or(key_code),
-                    modifiers,
-                },
-                at,
-            )?;
-            return Ok(());
-        }
-        if !chars.is_empty() {
+        // 字符输入优先于快捷键判定：AltGr 布局（德/法/波兰等）下按住 Ctrl+Alt
+        // 合成的字符（如 ä）会同时命中 CONTROL|OPTION 修饰，若先判 shortcut 会把
+        // 正常打字碎裂成 Ctrl+Alt+字母的 RawKey，且回放依赖目标机布局一致。
+        // 无 COMMAND 时字符非空即为文本输入，进入文本聚合。
+        if !chars.is_empty() && flags & COMMAND == 0 {
             if self.text.len().saturating_add(chars.len()) > crate::script::MAX_TEXT_BYTES {
                 bail!(
                     "录制文本超过 {MAX_TEXT_BYTES} 字节",
@@ -702,6 +781,17 @@ impl ScriptBuilder {
             }
             self.text.push_str(&chars);
             self.text_end = Some(at);
+            return Ok(());
+        }
+        let shortcut = flags & (COMMAND | CONTROL | OPTION) != 0;
+        if shortcut {
+            self.push_action(
+                Action::RawKey {
+                    key_code: raw_code.unwrap_or(key_code),
+                    modifiers,
+                },
+                at,
+            )?;
             return Ok(());
         }
         self.push_action(
@@ -892,6 +982,24 @@ impl ScriptBuilder {
 
     fn finish(mut self, name: Option<String>) -> Result<Script> {
         self.flush_text()?;
+        self.flush_scroll()?;
+        // 输入法组合输入期间，录制到的仅是组合期原始按键（拼音/罗马字），合成后的
+        // 最终文本不会出现在 keydown 事件中。对纯 ASCII 字母文本给出人工核对提示，
+        // 避免中文输入法下录出 "nihao" 这类内容被误当最终文本回放。
+        let contains_non_ascii_text = self
+            .steps
+            .iter()
+            .any(|step| matches!(&step.action, Action::TypeText { text } if text.chars().any(|c| !c.is_ascii())));
+        let contains_ascii_letter_text = self
+            .steps
+            .iter()
+            .any(|step| matches!(&step.action, Action::TypeText { text } if text.chars().all(|c| c.is_ascii() && !c.is_control())));
+        if contains_ascii_letter_text && !contains_non_ascii_text {
+            eprintln!(
+                "提示：录制文本均为纯 ASCII 字母，若使用了中文/日文等输入法，组合期录入的\
+                 可能是拼音或罗马字而非最终文本，请人工核对该段文本后再回放。"
+            );
+        }
         Ok(Script {
             version: SCRIPT_VERSION,
             name,
@@ -917,7 +1025,6 @@ pub fn record_with_stop(
     let worker_stop = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicUsize::new(0));
     let tap_disabled = Arc::new(AtomicBool::new(false));
-    let tap_port: Arc<AtomicPtr<c_void>> = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
     let focus_tracker = Arc::new(FocusTracker::start(Arc::clone(&stop))?);
     let (sender, receiver) = mpsc::sync_channel::<RawEvent>(EVENT_QUEUE_CAPACITY);
     let worker = thread::spawn({
@@ -965,7 +1072,6 @@ pub fn record_with_stop(
     let callback_dropped = Arc::clone(&dropped);
     let callback_stop = Arc::clone(&stop);
     let callback_disabled = Arc::clone(&tap_disabled);
-    let callback_port = Arc::clone(&tap_port);
     let current_pid = std::process::id() as i32;
     let tap = match CGEventTap::new(
         CGEventTapLocation::HID,
@@ -979,13 +1085,16 @@ pub fn record_with_stop(
             CGEventType::RightMouseDragged,
             CGEventType::OtherMouseDragged,
             CGEventType::KeyDown,
+            CGEventType::ScrollWheel,
         ],
         move |_proxy, event_type, event| {
             if matches!(
                 event_type,
                 CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
             ) {
-                let port = callback_port.load(Ordering::SeqCst);
+                // 用 tap 自身的 mach 端口重启用（见 TAP_PORT 说明），不依赖
+                // 回调首参 proxy 的类型契约。
+                let port = TAP_PORT.with(|slot| slot.get());
                 if !port.is_null() {
                     unsafe { CGEventTapEnable(port, 1) };
                 }
@@ -1051,6 +1160,24 @@ pub fn record_with_stop(
                         },
                     })
                 }
+                CGEventType::ScrollWheel => {
+                    // 轴 1 为垂直 delta（正值=向上），轴 2 为水平 delta（正值=向左）。
+                    // 鼠标滚轮为行单位（一格约 10 单位）；触控板平滑滚动为像素单位
+                    // （SCROLL_WHEEL_EVENT_IS_CONTINUOUS 非 0），按 3 格/100px 换算，
+                    // 避免触控板轻扫被录成上百行或与行单位混算。
+                    let vertical =
+                        event.get_double_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+                    let horizontal =
+                        event.get_double_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
+                    let is_continuous =
+                        event.get_double_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS);
+                    scroll_from_delta(vertical, horizontal, is_continuous != 0.0).map(
+                        |(direction, amount)| RawEvent {
+                            at,
+                            kind: RawKind::Scroll { direction, amount },
+                        },
+                    )
+                }
                 _ => None,
             };
             if let Some(raw) = raw {
@@ -1090,11 +1217,11 @@ pub fn record_with_stop(
             bail!("创建事件 Tap RunLoop Source 失败")
         }
     };
-    tap_port.store(
-        tap.mach_port().as_CFTypeRef() as *mut c_void,
-        Ordering::SeqCst,
-    );
     CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    // 回调与 RunLoop 同线程，在 add_source 前写入端口供回调重启用，
+    // 清理时清空，避免端口失效后仍被回调读取。
+    let tap_port = unsafe { tap.mach_port().as_CFTypeRef() as *mut c_void };
+    TAP_PORT.with(|slot| slot.set(tap_port));
     tap.enable();
 
     let started = Instant::now();
@@ -1113,7 +1240,8 @@ pub fn record_with_stop(
     CFRunLoop::get_current().remove_source(&source, unsafe { kCFRunLoopCommonModes });
     drop(source);
     drop(tap);
-    tap_port.store(std::ptr::null_mut(), Ordering::SeqCst);
+    // 端口已失效，清空避免回调再读到过期句柄。
+    TAP_PORT.with(|slot| slot.set(std::ptr::null_mut()));
     drop(sender);
     stop.store(true, Ordering::SeqCst);
     let script_result = worker.join().map_err(|_| anyhow!("录制工作线程异常退出"))?;
@@ -1282,6 +1410,45 @@ fn keyboard_unicode(event: *mut c_void) -> Zeroizing<String> {
     )
 }
 
+/// 将 macOS 滚轮 delta 归一化为 (方向, 格数)。垂直优先于水平。
+/// 方向按 CGEvent 语义：axis1 正值 = 向上滚动，axis2 正值 = 向左滚动
+/// （enigo 契约：正 length = 向下/向右，其 macOS 实现取负写入 CGEvent）。
+/// is_continuous 非 0 时为触控板像素滚动，按 100px≈3 格换算，避免与鼠标
+/// 行单位（一格约 10 单位）混算导致幅度失真。
+#[cfg(target_os = "macos")]
+fn scroll_from_delta(
+    vertical: f64,
+    horizontal: f64,
+    is_continuous: bool,
+) -> Option<(&'static str, u32)> {
+    const UNIT_PER_NOTCH: f64 = 10.0;
+    // 触控板像素单位：1 格 ≈ 33.3px（100px ≈ 3 格）。
+    const PIXELS_PER_NOTCH: f64 = 100.0 / 3.0;
+    let to_amount = |delta: f64| -> u32 {
+        let unit = if is_continuous {
+            PIXELS_PER_NOTCH
+        } else {
+            UNIT_PER_NOTCH
+        };
+        ((delta.abs() / unit).round() as u32).clamp(1, 100)
+    };
+    if vertical != 0.0 {
+        return Some(if vertical > 0.0 {
+            ("up", to_amount(vertical))
+        } else {
+            ("down", to_amount(vertical))
+        });
+    }
+    if horizontal != 0.0 {
+        return Some(if horizontal > 0.0 {
+            ("left", to_amount(horizontal))
+        } else {
+            ("right", to_amount(horizontal))
+        });
+    }
+    None
+}
+
 fn modifiers_from_flags(flags: u64) -> Vec<Modifier> {
     let mut modifiers = Vec::new();
     if flags & SHIFT != 0 {
@@ -1299,10 +1466,30 @@ fn modifiers_from_flags(flags: u64) -> Vec<Modifier> {
     modifiers
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn is_modifier(key_code: u16) -> bool {
     matches!(key_code, 54..=63)
 }
 
+/// Linux X11 keycode 修饰键检测（evdev 标准键码，见 xkeyboard-config keycodes/evdev）。
+/// X11 修饰键 keycode 与 macOS 不同，Linux 录制时需要此检测避免将
+/// 修饰键误判为普通按键。
+#[cfg(target_os = "linux")]
+fn is_linux_modifier(key_code: u16) -> bool {
+    matches!(
+        key_code,
+        37  // Left Ctrl
+            | 50  // Left Shift
+            | 62  // Right Shift
+            | 64  // Left Alt
+            | 105 // Right Ctrl
+            | 108 // Right Alt (AltGr)
+            | 133 // Left Super
+            | 134 // Right Super
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
 fn special_key(key_code: u16) -> Option<&'static str> {
     Some(match key_code {
         36 => "return",
@@ -1319,6 +1506,17 @@ fn special_key(key_code: u16) -> Option<&'static str> {
         119 => "end",
         116 => "pageup",
         121 => "pagedown",
+        // 以下 4 个是 map_windows_key 复用的合成键码：仅 Windows 录制会产出。
+        // macOS 上 113/114 对应 F15/Help 物理键，且 enigo macOS 不支持
+        // Insert/Numlock/ScrollLock，故不在此平台映射，保持 RawKey 回放。
+        #[cfg(target_os = "windows")]
+        114 => "insert",
+        #[cfg(target_os = "windows")]
+        113 => "capslock",
+        #[cfg(target_os = "windows")]
+        112 => "numlock",
+        #[cfg(target_os = "windows")]
+        110 => "scrolllock",
         122 => "f1",
         120 => "f2",
         99 => "f3",
@@ -1331,6 +1529,49 @@ fn special_key(key_code: u16) -> Option<&'static str> {
         109 => "f10",
         103 => "f11",
         111 => "f12",
+        _ => return None,
+    })
+}
+
+/// Linux X11 keycode 到语义按键名的映射（evdev 标准键码，见 xkeyboard-config
+/// keycodes/evdev：ESC=9、BKSP=22、TAB=23、RTRN=36、SPCE=65、CAPS=66、
+/// FK01..FK10=67..76、NMLK=77、SCLK=78、FK11=95、FK12=96、HOME=110、UP=111、
+/// PGUP=112、LEFT=113、RGHT=114、END=115、DOWN=116、PGDN=117、INS=118、DELE=119）。
+/// X11 keycode 与 macOS keycode 不同，Linux 录制时需要此映射生成语义 Key
+/// 动作，与 macOS/Windows 行为一致，避免全部退化为 RawKey。
+#[cfg(target_os = "linux")]
+fn linux_special_key(key_code: u16) -> Option<&'static str> {
+    Some(match key_code {
+        9 => "escape",
+        22 => "backspace",
+        23 => "tab",
+        36 => "return",
+        65 => "space",
+        66 => "capslock",
+        67 => "f1",
+        68 => "f2",
+        69 => "f3",
+        70 => "f4",
+        71 => "f5",
+        72 => "f6",
+        73 => "f7",
+        74 => "f8",
+        75 => "f9",
+        76 => "f10",
+        77 => "numlock",
+        78 => "scrolllock",
+        95 => "f11",
+        96 => "f12",
+        110 => "home",
+        111 => "up",
+        112 => "pageup",
+        113 => "left",
+        114 => "right",
+        115 => "end",
+        116 => "down",
+        117 => "pagedown",
+        118 => "insert",
+        119 => "delete",
         _ => return None,
     })
 }

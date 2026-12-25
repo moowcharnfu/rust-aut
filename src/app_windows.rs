@@ -21,6 +21,35 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{AppNotFound, RunningApp};
 use crate::script::AppRef;
 
+/// 用 taskkill /T /F 杀整个进程树，避免 launch 超时后残留子孙进程。
+/// 仅杀直接子进程会遗留应用派生的子进程，进程组清理更安全。
+/// 使用 SystemRoot\System32 绝对路径，避免 PATH 劫持同名可执行文件。
+fn kill_process_tree(pid: i32) {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let executable = system_root.join("System32").join("taskkill.exe");
+    let mut killer = Command::new(executable);
+    crate::session::sanitize_browser_command(&mut killer);
+    if let Ok(mut killer) = killer
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if killer.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = killer.kill();
+        let _ = killer.wait();
+    }
+}
+
 unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
     let windows = &mut *(parameter.0 as *mut Vec<HWND>);
     if IsWindowVisible(hwnd).as_bool() {
@@ -67,6 +96,9 @@ fn executable_path(pid: i32) -> Option<String> {
         );
         let _ = windows::Win32::Foundation::CloseHandle(handle);
         result.ok()?;
+        if size as usize > buffer.len() {
+            return None;
+        }
         Some(String::from_utf16_lossy(&buffer[..size as usize]))
     }
 }
@@ -227,8 +259,7 @@ pub fn launch(
         if executable_path(pid).is_some() {
             loop {
                 if let Err(error) = super::check_progress(stop, replay_deadline) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(pid);
                     return Err(error);
                 }
                 if visible_windows()
@@ -238,18 +269,19 @@ pub fn launch(
                     return super::wait_for_ax_ready(pid, stop, deadline);
                 }
                 if child.try_wait().context("检查启动进程失败")?.is_some() {
+                    // 启动进程已自行退出（启动器或崩溃），PID 可能被复用，
+                    // 不再对旧 PID 发 taskkill。
                     break;
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(pid);
                     bail!("等待应用窗口启动超时，PID={pid}");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+        } else {
+            kill_process_tree(pid);
         }
-        let _ = child.kill();
-        let _ = child.wait();
     }
     loop {
         super::check_progress(stop, replay_deadline)?;

@@ -61,6 +61,13 @@ impl ReplayInput {
     fn warp_cursor(&self, x: i32, y: i32) -> Result<()> {
         crate::input::warp_cursor(x, y)
     }
+
+    fn scroll(&self, amount: i32, axis: enigo::Axis) -> Result<()> {
+        self.0
+            .borrow_mut()
+            .scroll(amount, axis)
+            .map_err(|error| anyhow!("滚动模拟失败: {error}"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -376,7 +383,12 @@ fn validate_input_anchors(script: &Script) -> Result<()> {
             Action::Launch { .. } | Action::Click { .. } | Action::TypeSecret { .. } => {
                 anchored = true;
             }
-            Action::TypeText { .. } | Action::Key { .. } | Action::RawKey { .. } if !anchored => {
+            Action::TypeText { .. }
+            | Action::Key { .. }
+            | Action::RawKey { .. }
+            | Action::Drag { .. }
+                if !anchored =>
+            {
                 bail!(
                     "步骤 {} 的输入动作缺少目标应用锚点，拒绝向未知焦点输入",
                     index + 1
@@ -596,6 +608,94 @@ fn execute_step(
             sleep_with_deadline(scaled, stop, deadline)?;
             Ok(format!("等待 {} ms", scaled.as_millis()))
         }
+        Action::Scroll { direction, amount } => {
+            // Scroll 是输入动作：必须确认目标应用在前台，否则滚轮会落到任意前台应用。
+            // 与其他输入动作（Key/RawKey/TypeText/Drag）保持一致的防御口径。
+            ensure_input_target(*active_pid, stop_token, deadline)?;
+            check_replay_progress(stop, deadline)?;
+            let direction = direction.as_deref().unwrap_or("down");
+            let delta = i32::try_from(*amount).unwrap_or(i32::MAX);
+            use enigo::Axis;
+            match direction {
+                "up" => {
+                    enigo
+                        .scroll(-delta, Axis::Vertical)
+                        .map_err(|error| anyhow!("滚动失败: {error}"))?;
+                }
+                "down" => {
+                    enigo
+                        .scroll(delta, Axis::Vertical)
+                        .map_err(|error| anyhow!("滚动失败: {error}"))?;
+                }
+                "left" => {
+                    enigo
+                        .scroll(-delta, Axis::Horizontal)
+                        .map_err(|error| anyhow!("滚动失败: {error}"))?;
+                }
+                "right" => {
+                    enigo
+                        .scroll(delta, Axis::Horizontal)
+                        .map_err(|error| anyhow!("滚动失败: {error}"))?;
+                }
+                _ => bail!("不支持的滚动方向: {direction}"),
+            }
+            Ok(format!("滚动 {direction} {amount} 格"))
+        }
+        Action::Drag { from, to } => {
+            // Drag 是纯坐标动作（无 Target 可做 hit_test/PID 硬过滤），至少要求脚本
+            // 先建立应用锚点并确认目标应用处于前台，拒绝把拖拽落到未知应用上。
+            ensure_input_target(*active_pid, stop_token, deadline)?;
+            check_replay_progress(stop, deadline)?;
+            let start_x = round_coordinate(from[0])?;
+            let start_y = round_coordinate(from[1])?;
+            let end_x = round_coordinate(to[0])?;
+            let end_y = round_coordinate(to[1])?;
+            enigo
+                .warp_cursor(start_x, start_y)
+                .map_err(|error| anyhow!("拖拽起点定位失败: {error}"))?;
+            sleep_with_deadline(scaled_delay(50, options.speed), stop, deadline)?;
+            // 确认起点光标已到位（X11 warp 为无 reply 请求，避免按下时仍停在旧位置）。
+            let (actual_x, actual_y) = crate::input::cursor_position()?;
+            if actual_x != start_x || actual_y != start_y {
+                bail!(
+                    "拖拽起点光标未到位（期望 ({start_x}, {start_y})，实际 ({actual_x}, {actual_y})），拒绝按下"
+                );
+            }
+            // 校验起点光标下元素属于目标应用（重叠窗口置顶时按下会落到他窗，
+            // X11/Windows 按光标下窗口分发与前台无关，需按 hit_test PID 拦截）。
+            if let Some(element) = ax::hit_test(f64::from(actual_x), f64::from(actual_y))? {
+                if element.pid()? != *active_pid {
+                    bail!(
+                        "拖拽起点光标位于其他应用（PID={}），拒绝在目标应用（PID={}）之外按下",
+                        element.pid()?,
+                        active_pid.unwrap_or_default()
+                    );
+                }
+            }
+            enigo
+                .button(Button::Left, Direction::Press)
+                .map_err(|error| anyhow!("拖拽按下失败: {error}"))?;
+            // 分步移动到目标，模拟真实拖拽轨迹；移动/等待失败也必须抬起左键，避免按键卡住。
+            let move_result = (|| -> Result<()> {
+                let steps = 10;
+                for step in 1..=steps {
+                    let ratio = step as f64 / steps as f64;
+                    let x = start_x + (end_x - start_x) * ratio;
+                    let y = start_y + (end_y - start_y) * ratio;
+                    enigo
+                        .warp_cursor(x, y)
+                        .map_err(|error| anyhow!("拖拽移动失败: {error}"))?;
+                    sleep_with_deadline(scaled_delay(10, options.speed), stop, deadline)?;
+                }
+                Ok(())
+            })();
+            let release_result = enigo
+                .button(Button::Left, Direction::Release)
+                .map_err(|error| anyhow!("拖拽抬起失败: {error}"));
+            move_result?;
+            release_result?;
+            Ok(format!("拖拽 ({start_x}, {start_y}) -> ({end_x}, {end_y})"))
+        }
         Action::Assert {
             target,
             exists,
@@ -800,17 +900,58 @@ fn input_secret(
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<()> {
+    // 密码输入的 AX 焦点身份查询在 Linux 是逐节点 D-Bus 遍历，逐字符全量
+    // 验证会导致 N 字符密码产生 2N 次完整查询，长密码可能触发总 deadline。
+    // 用 SecretFocusGuard 节流：首尾必验，中间按 FOCUS_RECHECK_INTERVAL 节流，
+    // 每个字符仍保留 check_replay_progress 保证取消响应。安全窗口与文本输入
+    // 一致（约 500ms），焦点漂移会在下次节流窗口被捕获。
+    let mut focus_guard = SecretFocusGuard::new();
     let mut chunk = Zeroizing::new(String::new());
     for character in text.chars() {
-        verify_secret_focus(target, pid, focus_point, stop, deadline)?;
         check_replay_progress(stop, deadline)?;
+        focus_guard.verify(target, pid, focus_point, stop, deadline)?;
         chunk.push(character);
         enigo.text(&chunk).context("输入运行时密码失败")?;
         chunk.clear();
-        verify_secret_focus(target, pid, focus_point, stop, deadline)?;
         check_replay_progress(stop, deadline)?;
+        focus_guard.verify(target, pid, focus_point, stop, deadline)?;
     }
+    // 节流可能跳过最后一个字符后的复核，循环结束补一次全量焦点确认（首尾必验）。
+    verify_secret_focus(target, pid, focus_point, stop, deadline)?;
     Ok(())
+}
+
+/// 密码输入期间的焦点守卫：首尾全量验证，中间按 FOCUS_RECHECK_INTERVAL 节流。
+/// 与 InputFocusGuard 区别：密码字段的安全要求更高，首尾必做完整验证，
+/// 中间节流仅在距上次验证超过 FOCUS_RECHECK_INTERVAL 时才全量查询，
+/// 避免逐字符 AX 遍历的性能瓶颈。
+struct SecretFocusGuard {
+    last_verify: Option<Instant>,
+}
+
+impl SecretFocusGuard {
+    fn new() -> Self {
+        Self { last_verify: None }
+    }
+
+    fn verify(
+        &mut self,
+        target: &Target,
+        pid: i32,
+        focus_point: [f64; 2],
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<()> {
+        let now = Instant::now();
+        if self
+            .last_verify
+            .is_some_and(|at| now.duration_since(at) < FOCUS_RECHECK_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_verify = Some(now);
+        verify_secret_focus(target, pid, focus_point, stop, deadline)
+    }
 }
 
 fn validate_secret_key_names(script: &Script) -> Result<()> {
@@ -920,6 +1061,13 @@ fn dry_run_step(
             modifiers,
         } => Ok(format!("dry-run 原始按键 {key_code} {modifiers:?}")),
         Action::Wait { ms } => Ok(format!("dry-run 等待 {ms} ms")),
+        Action::Scroll { direction, amount } => {
+            Ok(format!("dry-run 滚动 {direction:?} {amount} 格"))
+        }
+        Action::Drag { from, to } => Ok(format!(
+            "dry-run 拖拽 ({:.1}, {:.1}) -> ({:.1}, {:.1})",
+            from[0], from[1], to[0], to[1]
+        )),
         Action::Assert {
             target,
             exists,
@@ -944,24 +1092,38 @@ fn execute_assert(
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<String> {
-    let located = match locate(target, false, false, stop, deadline) {
-        Ok(LocateOutcome::Found(located)) => located,
-        Ok(LocateOutcome::NotFound) => {
-            if exists {
-                return Err(AssertionMismatch(format!(
-                    "断言失败：期望存在，实际不存在，role={}",
-                    target.role
-                ))
-                .into());
+    // 断言允许动态标题回退（identifier/domIdentifier 锚定，忽略 title/window_title
+    // 变化），浏览器导航后标题变化时仍能定位；并做有限次重试，覆盖元素尚未渲染
+    // 或 AX 树惰性构建的瞬态。dry-run/严格断言路径不受影响（不影响语义）。
+    let located = (|| -> Result<Located> {
+        for attempt in 0..3 {
+            match locate(target, false, true, stop, deadline) {
+                Ok(LocateOutcome::Found(located)) => return Ok(located),
+                Ok(LocateOutcome::NotFound) => {
+                    if attempt < 2 {
+                        sleep_with_deadline(scaled_delay(150, 1.0), stop, deadline)?;
+                        continue;
+                    }
+                    if exists {
+                        return Err(AssertionMismatch(format!(
+                            "断言失败：期望存在，实际不存在，role={}",
+                            target.role
+                        ))
+                        .into());
+                    }
+                    return Ok("断言通过：目标不存在".to_owned());
+                }
+                Ok(LocateOutcome::Fallback(_)) => {
+                    bail!("断言定位不应返回坐标回退结果，请检查 locate 调用参数");
+                }
+                Err(error) if !exists && error.downcast_ref::<app::AppNotFound>().is_some() => {
+                    return Ok("断言通过：应用与目标不存在".to_owned());
+                }
+                Err(error) => return Err(error),
             }
-            return Ok("断言通过：目标不存在".to_owned());
         }
-        Ok(LocateOutcome::Fallback(_)) => unreachable!("assert never allows coordinate fallback"),
-        Err(error) if !exists && error.downcast_ref::<app::AppNotFound>().is_some() => {
-            return Ok("断言通过：应用与目标不存在".to_owned());
-        }
-        Err(error) => return Err(error),
-    };
+        unreachable!("assert localization retries return or bail")
+    })()?;
 
     if !exists {
         return Err(AssertionMismatch(format!(
@@ -1045,8 +1207,16 @@ fn is_secure_element(element: &ax::Element) -> Result<bool> {
 }
 
 fn redact_assert_value(_attribute: &str, value: Option<&str>) -> String {
+    // AXValue 可能承载输入内容，即使非安全字段也脱敏；其余属性（Title/Role/
+    // Identifier/Description/Subrole）显示实际值，便于断言失败时定位问题。
+    if _attribute == "AXValue" {
+        return match value {
+            Some(_) => "<redacted>".to_owned(),
+            None => "None".to_owned(),
+        };
+    }
     match value {
-        Some(_) => "<redacted>".to_owned(),
+        Some(value) => value.to_string(),
         None => "None".to_owned(),
     }
 }
@@ -1110,17 +1280,36 @@ fn locate_for_click(
 ) -> Result<Located> {
     let allow_fallback = options.allow_coordinate_fallback && !options.strict;
     for attempt in 0..5 {
-        match locate(target, allow_fallback, true, stop, deadline)? {
-            LocateOutcome::Found(located) | LocateOutcome::Fallback(located) => return Ok(located),
-            LocateOutcome::NotFound if attempt < 4 => {
-                sleep_with_deadline(scaled_delay(200, options.speed), stop, deadline)?;
+        match locate(target, allow_fallback, true, stop, deadline) {
+            Ok(LocateOutcome::Found(located) | LocateOutcome::Fallback(located)) => {
+                return Ok(located)
             }
-            LocateOutcome::NotFound => {
+            Ok(LocateOutcome::NotFound) => {
+                if attempt < 4 {
+                    sleep_with_deadline(scaled_delay(200, options.speed), stop, deadline)?;
+                    continue;
+                }
                 bail!(
                     "未找到匹配元素 role={} title={:?}；如确认使用录制坐标，请显式添加 --allow-coordinate-fallback",
                     target.role,
                     target.title
                 )
+            }
+            Err(error) => {
+                // 搜索预算耗尽（超时/超节点上限）是可自愈的瞬态：大页面 AX 树
+                // 惰性构建可能击穿单次 30s 预算，重试仍有机会命中；与"未找到"
+                // 同样进入重试循环，其余错误（权限/系统故障）直接上抛。
+                if ax::is_search_budget_error(&error) {
+                    if attempt < 4 {
+                        log::warn!(
+                            "AX 树搜索预算耗尽（第 {} 次尝试），退避后重试：{error:#}",
+                            attempt + 1
+                        );
+                        sleep_with_deadline(scaled_delay(200, options.speed), stop, deadline)?;
+                        continue;
+                    }
+                }
+                return Err(error);
             }
         }
     }
