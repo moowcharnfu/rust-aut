@@ -20,10 +20,24 @@ pub fn parse_key(name: &str) -> Result<Key> {
         "end" => Key::End,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
+        // enigo 对 Insert/Numlock/ScrollLock 有平台门控，门控范围各不相同
+        //（见 enigo keycodes.rs）：Insert/Numlock 在 Windows 或非 macOS Unix
+        // 存在；ScrollLock 仅在非 macOS Unix 存在（Windows 走 RawKey 扫描码，
+        // macOS 无对应变体）。解析臂须与 enigo 门控一一对齐，否则跨平台编译
+        // 会因引用不存在的变体而失败。
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
         "insert" => Key::Insert,
+        #[cfg(target_os = "macos")]
+        "insert" => bail!("当前平台不支持 insert 键"),
         "capslock" => Key::CapsLock,
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
         "numlock" => Key::Numlock,
+        #[cfg(target_os = "macos")]
+        "numlock" => bail!("当前平台不支持 numlock 键"),
+        #[cfg(all(unix, not(target_os = "macos")))]
         "scrolllock" => Key::ScrollLock,
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        "scrolllock" => bail!("当前平台不支持 scrolllock 键"),
         "f1" => Key::F1,
         "f2" => Key::F2,
         "f3" => Key::F3,

@@ -158,12 +158,15 @@ fn activate_with_timeout(
     // 置位独立标志只会让 activate_now 提前退出，不影响回放级 stop，后续
     // check_progress 报错时仍报告真实的超时原因而非"用户中断"。
     let activation_cancel = Arc::new(AtomicBool::new(false));
+    // 闭包 move 捕获需克隆 Arc：外层超时分支（177 行）还要置位同一标志，
+    // 不能把原 Arc 移入闭包（Arc 非 Copy）。克隆共享同一原子位，语义不变。
+    let worker_cancel = Arc::clone(&activation_cancel);
     DispatchQueue::main().exec_async(move || {
         let remaining = activation_deadline.saturating_duration_since(Instant::now());
         let result = if remaining.is_zero() {
             Err(anyhow::anyhow!("主线程激活任务已过期"))
         } else {
-            activate_now(pid, remaining, &activation_cancel, deadline)
+            activate_now(pid, remaining, &worker_cancel, deadline)
         };
         let _ = sender.send(result);
     });

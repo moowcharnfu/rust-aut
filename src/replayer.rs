@@ -664,7 +664,7 @@ fn execute_step(
             // 校验起点光标下元素属于目标应用（重叠窗口置顶时按下会落到他窗，
             // X11/Windows 按光标下窗口分发与前台无关，需按 hit_test PID 拦截）。
             if let Some(element) = ax::hit_test(f64::from(actual_x), f64::from(actual_y))? {
-                if element.pid()? != *active_pid {
+                if Some(element.pid()?) != *active_pid {
                     bail!(
                         "拖拽起点光标位于其他应用（PID={}），拒绝在目标应用（PID={}）之外按下",
                         element.pid()?,
@@ -680,8 +680,8 @@ fn execute_step(
                 let steps = 10;
                 for step in 1..=steps {
                     let ratio = step as f64 / steps as f64;
-                    let x = start_x + (end_x - start_x) * ratio;
-                    let y = start_y + (end_y - start_y) * ratio;
+                    let x = (f64::from(start_x) + (f64::from(end_x) - f64::from(start_x)) * ratio).round() as i32;
+                    let y = (f64::from(start_y) + (f64::from(end_y) - f64::from(start_y)) * ratio).round() as i32;
                     enigo
                         .warp_cursor(x, y)
                         .map_err(|error| anyhow!("拖拽移动失败: {error}"))?;
@@ -1095,10 +1095,17 @@ fn execute_assert(
     // 断言允许动态标题回退（identifier/domIdentifier 锚定，忽略 title/window_title
     // 变化），浏览器导航后标题变化时仍能定位；并做有限次重试，覆盖元素尚未渲染
     // 或 AX 树惰性构建的瞬态。dry-run/严格断言路径不受影响（不影响语义）。
-    let located = (|| -> Result<Located> {
+    // 断言定位结果的三态：直接通过（带通过文案，无需定位结果）或定位成功
+    //（需继续属性校验）。两态共用同一返回类型，避免 exists=false 的通过路径
+    // 被误当作“定位失败”而报错。
+    enum AssertLocate {
+        Pass(&'static str),
+        Located(Located),
+    }
+    let located = (|| -> Result<AssertLocate> {
         for attempt in 0..3 {
             match locate(target, false, true, stop, deadline) {
-                Ok(LocateOutcome::Found(located)) => return Ok(located),
+                Ok(LocateOutcome::Found(located)) => return Ok(AssertLocate::Located(located)),
                 Ok(LocateOutcome::NotFound) => {
                     if attempt < 2 {
                         sleep_with_deadline(scaled_delay(150, 1.0), stop, deadline)?;
@@ -1111,13 +1118,13 @@ fn execute_assert(
                         ))
                         .into());
                     }
-                    return Ok("断言通过：目标不存在".to_owned());
+                    return Ok(AssertLocate::Pass("断言通过：目标不存在"));
                 }
                 Ok(LocateOutcome::Fallback(_)) => {
                     bail!("断言定位不应返回坐标回退结果，请检查 locate 调用参数");
                 }
                 Err(error) if !exists && error.downcast_ref::<app::AppNotFound>().is_some() => {
-                    return Ok("断言通过：应用与目标不存在".to_owned());
+                    return Ok(AssertLocate::Pass("断言通过：应用与目标不存在"));
                 }
                 Err(error) => return Err(error),
             }
@@ -1125,6 +1132,12 @@ fn execute_assert(
         unreachable!("assert localization retries return or bail")
     })()?;
 
+    // 通过路径直接返回文案；定位成功才继续，此时 exists 必为 true（否则
+    // NotFound/AppNotFound 分支已返回 Pass）。
+    let located = match located {
+        AssertLocate::Pass(message) => return Ok(message.to_string()),
+        AssertLocate::Located(located) => located,
+    };
     if !exists {
         return Err(AssertionMismatch(format!(
             "断言失败：期望不存在，实际存在，role={}",

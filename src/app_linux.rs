@@ -284,7 +284,7 @@ pub fn frontmost_pid() -> Option<i32> {
     if result.is_err() {
         reset_x11_connection();
     }
-    result.ok()
+    result.unwrap_or(None)
 }
 
 pub fn bundle_id(pid: i32) -> Option<String> {

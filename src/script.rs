@@ -243,7 +243,7 @@ impl Script {
         if data.len() as u64 > MAX_SCRIPT_BYTES {
             bail!("脚本超过最大允许大小 {} 字节", MAX_SCRIPT_BYTES);
         }
-        let value: serde_json::Value = serde_json::from_slice(&data)
+        let mut value: serde_json::Value = serde_json::from_slice(&data)
             .with_context(|| format!("解析脚本失败: {}", path.display()))?;
         if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) {
             if version < u64::from(MIN_SUPPORTED_VERSION) {
