@@ -28,20 +28,28 @@ const MAX_WINDOWS: usize = 128;
 const MAX_DEPTH: usize = 64;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 搜索预算耗尽类错误（时间预算或节点/队列上限）是可自愈的瞬态：大页面 AX 树
-/// 惰性构建可能击穿单次预算，重试仍有机会命中；调用方可据此决定退避重试。
-/// 以错误链文本匹配，与 find_best_with_policy 中 bail! 的文案保持同步。
+/// 搜索预算耗尽类错误（时间预算或节点/队列上限）标记类型。可自愈的瞬态：
+/// 大页面 AX 树惰性构建可能击穿单次预算，重试仍有机会命中；调用方据此决定
+/// 退避重试。用类型而非错误文案匹配，避免文案改动静默破坏重试语义。
+#[derive(Debug)]
+pub struct SearchBudgetError(pub String);
+
+impl std::fmt::Display for SearchBudgetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SearchBudgetError {}
+
 pub fn is_search_budget_error(error: &anyhow::Error) -> bool {
-    const PREFIXES: [&str; 3] = [
-        "AX 树搜索超过时间预算",
-        "AX 树搜索节点超过上限",
-        "AX 树搜索队列超过上限",
-    ];
-    error.chain().any(|error| {
-        PREFIXES
-            .iter()
-            .any(|prefix| error.to_string().starts_with(prefix))
-    })
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<SearchBudgetError>().is_some())
+}
+
+fn budget_bail(message: String) -> anyhow::Error {
+    anyhow::Error::new(SearchBudgetError(message))
 }
 const ATTR_READ_ATTEMPTS: usize = 2;
 const ATTR_READ_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -410,7 +418,7 @@ pub(crate) fn element_info_until(
 ) -> Result<ElementInfo> {
     // AXRoleDescription 仅用于弱匹配与展示；读取失败按无值处理（保持历史容错，
     // 避免单个节点返回 kAXErrorFailure 中断录制、inspect 与安全焦点确认）。
-    element_info_with(element, deadline, &|name| name != ROLE_DESCRIPTION)
+    element_info_with(element, deadline, None, &|name| name != ROLE_DESCRIPTION)
 }
 
 /// 定位搜索专用：目标脚本没有引用的属性读不出来时按无值处理，
@@ -419,45 +427,47 @@ fn element_info_for_target(
     element: &AXElement,
     deadline: Option<Instant>,
     target: &Target,
+    stop: Option<&AtomicBool>,
 ) -> Result<ElementInfo> {
-    element_info_with(element, deadline, &|name| attr_required(target, name))
+    element_info_with(element, deadline, stop, &|name| attr_required(target, name))
 }
 
 fn element_info_with(
     element: &AXElement,
     deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
     required: &dyn Fn(&str) -> bool,
 ) -> Result<ElementInfo> {
     let reader = AttrReader { required };
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let role = try_string_attr(element, ROLE)?.unwrap_or_else(|| "AXUnknown".to_owned());
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let (path, path_truncated) = ancestry_until(element, deadline)?;
     let window_title = path
         .iter()
         .filter(|part| part.role == "AXWindow")
         .find_map(|part| part.title.clone());
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let subrole = reader.string(element, SUBROLE)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let role_description = reader.string(element, ROLE_DESCRIPTION)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let title = reader.string(element, TITLE)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let identifier = reader.string(element, IDENTIFIER)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let description = reader.string(element, DESCRIPTION)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let placeholder = reader.string(element, PLACEHOLDER)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let dom_identifier = reader.string(element, DOM_IDENTIFIER)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let help = reader.string(element, HELP)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let point = reader.point(element)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     let size = reader.size(element)?;
-    check_ax_progress(deadline)?;
+    check_ax_progress_or_stop(deadline, stop)?;
     Ok(ElementInfo {
         subrole,
         role_description,
@@ -474,6 +484,18 @@ fn element_info_with(
         path_truncated,
         role,
     })
+}
+
+/// 属性读取检查点：既检查时间预算，也检查停止标志。定位搜索在单节点全量
+/// 属性读取（多次 D-Bus 调用）期间仅靠 BFS 顶层检查会形成停止盲区，把检查
+/// 下沉到每个属性读取后，使停止请求在长耗时搜索中及时生效。`stop` 为 None
+/// 时仅检查时间预算，与原 `check_ax_progress` 行为一致。
+fn check_ax_progress_or_stop(deadline: Option<Instant>, stop: Option<&AtomicBool>) -> Result<()> {
+    check_ax_progress(deadline)?;
+    if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+        bail!("用户中断");
+    }
+    Ok(())
 }
 
 /// 目标是否把该属性当作硬过滤条件；是则必须真的读到值才能判断匹配。
@@ -1199,10 +1221,10 @@ fn find_best_with_policy(
             bail!("用户中断");
         }
         if Instant::now() >= deadline {
-            bail!("AX 树搜索超过时间预算");
+            return Err(budget_bail("AX 树搜索超过时间预算".to_string()));
         }
         if visited >= max_nodes {
-            bail!("AX 树搜索节点超过上限 {max_nodes}");
+            return Err(budget_bail(format!("AX 树搜索节点超过上限 {max_nodes}")));
         }
         visited += 1;
 
@@ -1228,7 +1250,7 @@ fn find_best_with_policy(
         }
         let mut candidate = None;
         if target.role == "AXUnknown" || target.role == role {
-            let info = match element_info_for_target(&element, Some(deadline), target) {
+            let info = match element_info_for_target(&element, Some(deadline), target, stop) {
                 Ok(info) => info,
                 Err(error) if stale_error(&error) => {
                     stale_nodes = true;
@@ -1285,7 +1307,7 @@ fn find_best_with_policy(
         }
         for child in children {
             if queued >= max_nodes {
-                bail!("AX 树搜索队列超过上限 {max_nodes}");
+                return Err(budget_bail(format!("AX 树搜索队列超过上限 {max_nodes}")));
             }
             queued += 1;
             queue.push_back((child, depth + 1));

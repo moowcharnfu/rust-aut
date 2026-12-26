@@ -487,12 +487,19 @@ impl Script {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("script.json");
+        // nonce 引入进程内自增计数器：纯纳秒时间戳在同进程同纳秒连续保存两个
+        // 脚本时会冲突，create_new 使第二次保存直接失败。
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let temporary =
-            path.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+        let temporary = path.with_file_name(format!(
+            ".{file_name}.{}.{nonce}.{sequence}.tmp",
+            std::process::id()
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

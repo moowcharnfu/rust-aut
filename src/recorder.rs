@@ -70,7 +70,7 @@ fn warn_focus_failure(message: String) {
     if warnings.len() > MAX_FOCUS_WARNINGS {
         warnings.remove(0);
     }
-    eprintln!("警告：{message}");
+    log::warn!("警告：{message}");
 }
 
 #[cfg(target_os = "macos")]
@@ -248,7 +248,7 @@ impl FocusTracker {
                             Ok(Some((right.0.clone(), left.1 || right.1)))
                         }
                         _ => {
-                            eprintln!(
+                            log::warn!(
                                 "警告：按键事件前后焦点不一致，前={:?}，后={:?}",
                                 before.status.as_ref().map(|(identity, secure)| {
                                     (identity.pid, identity.role.clone(), *secure)
@@ -263,7 +263,7 @@ impl FocusTracker {
                 }
             }
             if Instant::now() >= deadline {
-                eprintln!(
+                log::warn!(
                     "警告：按键焦点采样不稳定，样本数={}，前样本={:?}，后样本={:?}",
                     history.len(),
                     before.map(|sample| {
@@ -450,17 +450,24 @@ impl ScriptBuilder {
                     if can_merge {
                         if let Some(step) = self.steps.last_mut() {
                             if let Action::Click { click_count, .. } = &mut step.action {
-                                *click_count = click_count.saturating_add(1);
-                                self.previous_at = Some(event.at);
-                                self.last_click = Some(ClickSnapshot {
-                                    at: event.at,
-                                    x,
-                                    y,
-                                    button,
-                                    flags,
-                                });
-                                self.secure_identity = None;
-                                return Ok(());
+                                // clickCount 校验上限为 20（script.rs validate）：
+                                // 达到上限后不再合并，落回新建 Click 步骤，避免整场
+                                // 录制在保存时因校验失败而作废。
+                                if *click_count >= 20 {
+                                    self.last_click = None;
+                                } else {
+                                    *click_count = click_count.saturating_add(1);
+                                    self.previous_at = Some(event.at);
+                                    self.last_click = Some(ClickSnapshot {
+                                        at: event.at,
+                                        x,
+                                        y,
+                                        button,
+                                        flags,
+                                    });
+                                    self.secure_identity = None;
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -473,16 +480,21 @@ impl ScriptBuilder {
                         let click_index = self.steps.len().saturating_sub(2);
                         if let Some(step) = self.steps.get_mut(click_index) {
                             if let Action::Click { click_count, .. } = &mut step.action {
-                                *click_count = click_count.saturating_add(1);
-                                self.previous_at = Some(event.at);
-                                self.last_click = Some(ClickSnapshot {
-                                    at: event.at,
-                                    x,
-                                    y,
-                                    button,
-                                    flags,
-                                });
-                                return Ok(());
+                                // 同上：clickCount 达到 20 上限后不再合并。
+                                if *click_count >= 20 {
+                                    self.last_click = None;
+                                } else {
+                                    *click_count = click_count.saturating_add(1);
+                                    self.previous_at = Some(event.at);
+                                    self.last_click = Some(ClickSnapshot {
+                                        at: event.at,
+                                        x,
+                                        y,
+                                        button,
+                                        flags,
+                                    });
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -501,14 +513,14 @@ impl ScriptBuilder {
                         Err(error) => {
                             if !warned_retry {
                                 warned_retry = true;
-                                eprintln!("警告：点击目标解析重试 ({x:.1}, {y:.1})：{error:#}");
+                                log::warn!("警告：点击目标解析重试 ({x:.1}, {y:.1})：{error:#}");
                             }
                             if Instant::now() >= deadline {
                                 // 目标解析失败多属可自愈瞬态（Chromium 收到 AX 查询才
                                 // 建树，冷启动可能超 2s）。终止整场录制并丢弃此前全部步骤
                                 // 代价过大：改为跳过该次点击，保留已录步骤，并提示用户
                                 // 该步未入库，可重新录制该步骤。
-                                eprintln!(
+                                log::warn!(
                                     "警告：点击目标 ({x:.1}, {y:.1}) 解析超时，已跳过该次点击，保留此前录制的步骤。"
                                 );
                                 self.flush_text()?;
@@ -528,7 +540,7 @@ impl ScriptBuilder {
                 }
                 if unsupported_target(&target) {
                     if !self.warned_unsupported {
-                        eprintln!("警告：已跳过不兼容的菜单或状态栏点击目标。");
+                        log::warn!("警告：已跳过不兼容的菜单或状态栏点击目标。");
                         self.warned_unsupported = true;
                     }
                     self.flush_text()?;
@@ -609,7 +621,7 @@ impl ScriptBuilder {
                     Some(existing) if existing == direction => {
                         let merged = self.scroll_amount.saturating_add(amount);
                         if merged > 100 && self.scroll_amount < 100 {
-                            eprintln!(
+                            log::warn!(
                                 "警告：滚轮累积量超过 100 格上限，多余量被截断；请分段滚动或缩小单次幅度"
                             );
                         }
@@ -849,7 +861,7 @@ impl ScriptBuilder {
             self.has_secret_placeholder = false;
         }
         if self.secure_input && !self.warned_secure {
-            eprintln!("提示：检测到安全输入字段，将录制 typeSecret 占位；回放时需提供运行时密码。");
+            log::warn!("提示：检测到安全输入字段，将录制 typeSecret 占位；回放时需提供运行时密码。");
             self.warned_secure = true;
         }
         Ok(self.secure_input)
@@ -869,7 +881,7 @@ impl ScriptBuilder {
             at,
         )?;
         if !self.warned_secure {
-            eprintln!("提示：已记录安全输入字段的 typeSecret 占位；回放时需提供运行时密码。");
+            log::warn!("提示：已记录安全输入字段的 typeSecret 占位；回放时需提供运行时密码。");
             self.warned_secure = true;
         }
         Ok(())
@@ -946,7 +958,9 @@ impl ScriptBuilder {
         }
         let delay = self
             .previous_at
-            .map(|previous| at.duration_since(previous).as_millis().min(10_000) as u64)
+            .map(|previous| {
+                at.saturating_duration_since(previous).as_millis().min(10_000) as u64
+            })
             .unwrap_or(0);
         self.steps.push(Step {
             action,
@@ -965,7 +979,10 @@ impl ScriptBuilder {
         }
         let delay = match (self.text_start, self.previous_at) {
             (Some(start), Some(previous)) => {
-                start.duration_since(previous).as_millis().min(10_000) as u64
+                start
+                    .saturating_duration_since(previous)
+                    .as_millis()
+                    .min(10_000) as u64
             }
             _ => 0,
         };
@@ -995,7 +1012,7 @@ impl ScriptBuilder {
             .iter()
             .any(|step| matches!(&step.action, Action::TypeText { text } if text.chars().all(|c| c.is_ascii() && !c.is_control())));
         if contains_ascii_letter_text && !contains_non_ascii_text {
-            eprintln!(
+            log::warn!(
                 "提示：录制文本均为纯 ASCII 字母，若使用了中文/日文等输入法，组合期录入的\
                  可能是拼音或罗马字而非最终文本，请人工核对该段文本后再回放。"
             );

@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -221,6 +221,10 @@ struct ReplayEvent {
     error: Option<String>,
 }
 
+/// 静态 UI 服务并发连接上限：每个连接派生一个线程，无上限时本机大量回环
+/// 连接可耗尽线程与内存。超限连接直接丢弃。
+const MAX_UI_CONNECTIONS: usize = 32;
+
 struct StaticServer {
     url: Url,
     stop: Arc<AtomicBool>,
@@ -246,6 +250,9 @@ impl StaticServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        // 并发连接上限：每个连接派生一个线程，无上限时本机大量回环连接可耗尽
+        // 线程与内存。超限连接直接丢弃，不派生线程。计数在连接处理结束递减。
+        let connection_count = Arc::new(AtomicUsize::new(0));
         let expected_hosts = Arc::new(vec![
             format!("localhost:{}", address.port()),
             format!("127.0.0.1:{}", address.port()),
@@ -256,8 +263,18 @@ impl StaticServer {
                 for listener in &listeners {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // 已满则直接关闭连接，拒绝派生线程。
+                            if connection_count.load(Ordering::SeqCst) >= MAX_UI_CONNECTIONS {
+                                drop(stream);
+                                continue;
+                            }
+                            connection_count.fetch_add(1, Ordering::SeqCst);
                             let expected_hosts = Arc::clone(&expected_hosts);
-                            thread::spawn(move || serve_ui(stream, &expected_hosts));
+                            let counter = Arc::clone(&connection_count);
+                            thread::spawn(move || {
+                                serve_ui(stream, &expected_hosts);
+                                counter.fetch_sub(1, Ordering::SeqCst);
+                            });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(error) => {
@@ -767,42 +784,54 @@ fn start_recording(
         })
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("录制任务异常: {error}")));
-        let payload = match result {
-            Ok(script) => match app_state.ensure_authorized(Path::new(&path)) {
-                Ok(path) => match script.save(&path) {
-                    Ok(()) => RecordingResult {
-                        generation,
-                        script: Some(script),
-                        error: None,
-                        path: Some(result_path.clone()),
+        // catch_unwind 包裹结果构造：若此处 panic，finish 将不执行，
+        // runtime.operation 永久占用导致后续任务无法启动。panic 转为错误
+        // 事件上报，finish 无条件执行。
+        let fallback_path = result_path.clone();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match result {
+                Ok(script) => match app_state.ensure_authorized(Path::new(&path)) {
+                    Ok(path) => match script.save(&path) {
+                        Ok(()) => RecordingResult {
+                            generation,
+                            script: Some(script),
+                            error: None,
+                            path: Some(result_path.clone()),
+                        },
+                        Err(error) => {
+                            app_state.dirty.store(true, Ordering::SeqCst);
+                            RecordingResult {
+                                generation,
+                                script: Some(script),
+                                error: Some(format!("保存脚本失败: {error:#}")),
+                                path: Some(result_path.clone()),
+                            }
+                        }
                     },
                     Err(error) => {
                         app_state.dirty.store(true, Ordering::SeqCst);
                         RecordingResult {
                             generation,
                             script: Some(script),
-                            error: Some(format!("保存脚本失败: {error:#}")),
+                            error: Some(format!("保存脚本失败: {error}")),
                             path: Some(result_path.clone()),
                         }
                     }
                 },
-                Err(error) => {
-                    app_state.dirty.store(true, Ordering::SeqCst);
-                    RecordingResult {
-                        generation,
-                        script: Some(script),
-                        error: Some(format!("保存脚本失败: {error}")),
-                        path: Some(result_path.clone()),
-                    }
-                }
-            },
-            Err(error) => RecordingResult {
-                generation,
-                script: None,
-                error: Some(format!("{error:#}")),
-                path: Some(result_path),
-            },
-        };
+                Err(error) => RecordingResult {
+                    generation,
+                    script: None,
+                    error: Some(format!("{error:#}")),
+                    path: Some(result_path),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| RecordingResult {
+            generation,
+            script: None,
+            error: Some("录制任务异常退出".to_string()),
+            path: Some(fallback_path),
+        });
         app_state.finish(generation);
         let _ = window.emit("recording-finished", &payload);
     });
@@ -854,18 +883,27 @@ async fn start_replay(
             Ok(Err(error)) => Err(error),
             Err(error) => Err(anyhow::anyhow!("读取回放脚本任务异常: {error}")),
         };
-        let payload = match result {
-            Ok(report) => ReplayEvent {
-                generation,
-                report: Some(report),
-                error: None,
-            },
-            Err(error) => ReplayEvent {
-                generation,
-                report: None,
-                error: Some(format!("{error:#}")),
-            },
-        };
+        // 同 start_recording：catch_unwind 保证 payload 构造 panic 时
+        // finish 仍执行，runtime.operation 不会被永久占用。
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match result {
+                Ok(report) => ReplayEvent {
+                    generation,
+                    report: Some(report),
+                    error: None,
+                },
+                Err(error) => ReplayEvent {
+                    generation,
+                    report: None,
+                    error: Some(format!("{error:#}")),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| ReplayEvent {
+            generation,
+            report: None,
+            error: Some("回放任务异常退出".to_string()),
+        });
         app_state.finish(generation);
         let _ = window.emit("replay-finished", &payload);
     });

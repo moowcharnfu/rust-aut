@@ -156,8 +156,7 @@ impl ChromiumProvider {
         if let Some(url) = url {
             let result = self.command("Page.navigate", json!({ "url": url }))?;
             if let Some(error) = result.get("errorText").and_then(Value::as_str) {
-                let _ = error;
-                bail!("浏览器导航失败");
+                bail!("浏览器导航失败: {error}");
             }
         }
         if let Some(expected_origin) = expected_origin {
@@ -460,11 +459,15 @@ impl ChromiumProvider {
         let handshake = loop {
             let remaining = handshake_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                // shutdown 促使握手线程内的连接/读写尽快失败返回，join 保证
+                // 线程与连接句柄的生命周期收敛到主流程，不滞留到进程退出。
                 let _ = interrupt_stream.shutdown(std::net::Shutdown::Both);
+                let _ = handshake_thread.join();
                 bail!("CDP WebSocket 握手超过总时限");
             }
             if self.cleanup_deadline.is_none() && crate::util::interrupted() {
                 let _ = interrupt_stream.shutdown(std::net::Shutdown::Both);
+                let _ = handshake_thread.join();
                 bail!("用户中断");
             }
             match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
@@ -476,6 +479,7 @@ impl ChromiumProvider {
             }
             if Instant::now() >= handshake_deadline {
                 let _ = interrupt_stream.shutdown(std::net::Shutdown::Both);
+                let _ = handshake_thread.join();
                 bail!("CDP WebSocket 握手超过 5 秒总时限");
             }
         };

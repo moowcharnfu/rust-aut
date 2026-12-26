@@ -269,9 +269,23 @@ fn wait_for_completion(
         Ordering::Acquire,
     ) {
         Ok(_) => Err(anyhow!("等待 macOS 主线程输入超时")),
-        Err(REQUEST_RUNNING) => receiver
-            .recv()
-            .context("macOS 主线程已开始输入，但结果丢失")?,
+        Err(REQUEST_RUNNING) => {
+            // 主队列已取出请求并开始执行，结果只能等主队列回传；但 recv()
+            // 无超时会在主队列卡死时永久阻塞。分片等待并检查 stop：主队列
+            // 停止后会丢弃结果并关闭通道，Disconnected 转为错误返回。
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    bail!("已请求停止输入");
+                }
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(result) => return result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        bail!("macOS 主线程已开始输入，但结果丢失")
+                    }
+                }
+            }
+        }
         Err(_) => Err(anyhow!("macOS 主线程输入会话已关闭")),
     }
 }

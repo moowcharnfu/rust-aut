@@ -290,7 +290,7 @@ pub fn replay_with_secrets(
                 report.failed += 1;
                 let message = format!("{error:#}");
                 report.failures.push(format!("步骤 {number}: {message}"));
-                eprintln!("[{number}/{}] 失败 {message}", script.steps.len());
+                log::warn!("[{number}/{}] 失败 {message}", script.steps.len());
                 if stops_after_failure(&step.action, options, &stop, &error) {
                     break;
                 }
@@ -1384,7 +1384,7 @@ fn locate(
         if let Some([x, y]) = target.point {
             let geo = ax::geo_reference(&application, target, Some(deadline));
             let [x, y] = geo.map_point([x, y]);
-            eprintln!(
+            log::warn!(
                 "警告：未找到匹配元素 role={} title={:?}，回退到坐标 ({x:.1}, {y:.1})",
                 target.role, target.title
             );
@@ -1526,7 +1526,13 @@ fn round_coordinate(value: f64) -> Result<i32> {
     if !value.is_finite() {
         bail!("坐标不是有限数值");
     }
-    Ok(value.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+    let rounded = value.round();
+    if rounded < i32::MIN as f64 || rounded > i32::MAX as f64 {
+        // 现场窗口几何异常（多显示器负坐标、超大虚拟桌面）可能超出 i32 域，
+        // 截断前记录原始值，避免静默移动到屏幕边缘后无从排障。
+        log::warn!("坐标 {value} 超出 i32 域，已截断到 i32 边界");
+    }
+    Ok(rounded.clamp(i32::MIN as f64, i32::MAX as f64) as i32)
 }
 
 #[cfg(test)]
@@ -1940,7 +1946,9 @@ mod tests {
             allow_coordinate_fallback: false,
         };
         let error = replay(&script, &options).unwrap_err();
-        assert!(error.to_string().contains("缩放后的总等待时间"));
+        // 0f22bca 起 Script::validate 先行做未缩放总等待校验（含点击按压/
+        // 间隔/指针等待），本用例的预算击穿由它报告，先于回放期的缩放校验。
+        assert!(error.to_string().contains("总等待时间超过一小时上限"));
     }
 
     #[test]
@@ -1981,10 +1989,18 @@ mod tests {
     }
 
     #[test]
-    fn assertion_values_are_always_redacted() {
+    fn assertion_axvalue_is_always_redacted() {
+        // 0f22bca 起脱敏语义收敛：AXValue 可能承载输入内容恒脱敏；其余属性
+        // （Title/Role/Identifier 等）显示实际值，便于断言失败时定位问题。
         assert_eq!(
-            redact_assert_value("AXTitle", Some("secret-title")),
+            redact_assert_value("AXValue", Some("secret-value")),
             "<redacted>"
         );
+        assert_eq!(redact_assert_value("AXValue", None), "None");
+        assert_eq!(
+            redact_assert_value("AXTitle", Some("secret-title")),
+            "secret-title"
+        );
+        assert_eq!(redact_assert_value("AXTitle", None), "None");
     }
 }

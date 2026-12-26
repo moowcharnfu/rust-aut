@@ -218,7 +218,7 @@ fn activate_now(
             let activated = application.activateWithOptions(options);
             if !activated || started.elapsed() >= Duration::from_millis(300) {
                 if let Err(error) = activate_with_applescript(&application, stop, deadline) {
-                    eprintln!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");
+                    log::warn!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");
                 }
                 fallback_attempted = true;
             }

@@ -307,7 +307,10 @@ fn session_command(command: SessionCommand) -> Result<()> {
     child.args(&command[1..]);
     #[cfg(unix)]
     child.process_group(0);
-    session::sanitize_command(&mut child);
+    // 子命令必须与浏览器启动/taskkill 路径同口径，同时剥离 RUST_IE_* 与
+    // RUST_AUT_SECRET_*：否则用户在 shell 中导出的 typeSecret 运行时密码会
+    // 明文泄漏到非受控子进程及其后代。
+    session::sanitize_browser_command(&mut child);
     let result = (|| -> Result<std::process::ExitStatus> {
         let mut child = child.spawn().context("启动子命令失败")?;
         loop {

@@ -213,7 +213,7 @@ async fn accessible<'a>(
 }
 
 async fn pid_for_object(
-    connection: &AccessibilityConnection,
+    proxy: &atspi::zbus::fdo::DBusProxy<'_>,
     object: &ObjectRefOwned,
 ) -> atspi::Result<i32> {
     let name = object.name_as_str().ok_or_else(|| {
@@ -228,7 +228,6 @@ async fn pid_for_object(
             "invalid AT-SPI bus name",
         ))
     })?;
-    let proxy = atspi::zbus::fdo::DBusProxy::new(connection.connection()).await?;
     Ok(proxy.get_connection_unix_process_id(unique).await? as i32)
 }
 
@@ -237,6 +236,9 @@ async fn pid_for_object(
 /// 重置，反而在最需要焦点守卫的场景下失效。超预算时返回 None，调用方按
 /// "焦点查询不可用" 降级（PID 校验仍生效），不影响正确性。
 const FOCUS_SEARCH_NODE_BUDGET: usize = 2_048;
+/// from_point 命中搜索的节点预算：与 FOCUS_SEARCH_NODE_BUDGET 同款策略，
+/// 超预算提前收敛，避免大页面打满外层 5s 超时后被误报为系统错误。
+const POINT_SEARCH_NODE_BUDGET: usize = 2_048;
 
 async fn find_focused_inner(
     connection: &AccessibilityConnection,
@@ -335,12 +337,20 @@ async fn find_at_point(
     y: f64,
     depth: usize,
     best: &mut Option<(f64, AXElement)>,
+    budget: &mut usize,
 ) -> atspi::Result<()> {
     if depth > 64 {
         return Ok(());
     }
+    // 节点预算与 find_focused 同款策略：Chromium 万节点树逐节点多次 D-Bus
+    // 调用会打满外层 5s 超时并把"预算耗尽"误报为系统错误。超预算时保留已
+    // 找到的最小面积命中节点提前收敛（best 是累积最优，提前返回语义正确）。
+    if *budget == 0 {
+        return Ok(());
+    }
     let node = accessible(connection, object).await?;
     let role = node.get_role().await?;
+    *budget = budget.saturating_sub(1);
     if node.get_state().await?.contains(State::Visible) {
         if let Ok(proxies) = node.proxies().await {
             if let Ok(component) = proxies.component().await {
@@ -381,6 +391,7 @@ async fn find_at_point(
                 y,
                 depth + 1,
                 best,
+                budget,
             ))
             .await
             {
@@ -495,11 +506,14 @@ impl AXElement {
         with_connection(|connection| async move {
             let root = connection.root_accessible_on_registry().await?;
             let mut first_error = None;
+            // 进程 PID 查询代理在循环外创建一次复用：循环内每次新建 DBusProxy
+            // 涉及服务发现协商，多应用遍历时开销累积。
+            let pid_proxy = atspi::zbus::fdo::DBusProxy::new(connection.connection()).await?;
             for app in root.get_children().await? {
                 if app.is_null() {
                     continue;
                 }
-                match pid_for_object(&connection, &app).await {
+                match pid_for_object(&pid_proxy, &app).await {
                     Ok(app_pid) if app_pid == pid => return Ok(Self { object: app, pid }),
                     Ok(_) => {}
                     Err(error) if stale_atspi(&error) => continue,
@@ -529,6 +543,10 @@ impl AXElement {
             let root = connection.root_accessible_on_registry().await?;
             let mut best = None;
             let mut first_error = None;
+            // 与 find_focused 同款节点预算：超预算时保留已命中的最小面积节点，
+            // 避免大页面打满 5s 外层超时后被误报为系统错误。
+            let mut budget = POINT_SEARCH_NODE_BUDGET;
+            let pid_proxy = atspi::zbus::fdo::DBusProxy::new(connection.connection()).await?;
             for app in root.get_children().await? {
                 if app.is_null() {
                     continue;
@@ -537,11 +555,11 @@ impl AXElement {
                     if object_contains_point(&connection, &app, x, y).await? == Some(false) {
                         return Ok(());
                     }
-                    let pid = pid_for_object(&connection, &app).await?;
+                    let pid = pid_for_object(&pid_proxy, &app).await?;
                     if Some(pid) != topmost_pid {
                         return Ok(());
                     }
-                    find_at_point(&connection, &app, pid, x, y, 0, &mut best).await
+                    find_at_point(&connection, &app, pid, x, y, 0, &mut best, &mut budget).await
                 }
                 .await;
                 match result {
@@ -696,11 +714,14 @@ impl AXElement {
                         }
                         let root = connection.root_accessible_on_registry().await?;
                         let mut first_error = None;
+                        let pid_proxy = atspi::zbus::fdo::DBusProxy::new(connection.connection())
+                            .await
+                            .map_err(AXError::from)?;
                         for app in root.get_children().await? {
                             if app.is_null() {
                                 continue;
                             }
-                            let app_pid = match pid_for_object(&connection, &app).await {
+                            let app_pid = match pid_for_object(&pid_proxy, &app).await {
                                 Ok(pid) => pid,
                                 Err(error) if stale_atspi(&error) => continue,
                                 Err(error) => {
