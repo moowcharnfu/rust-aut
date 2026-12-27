@@ -116,8 +116,8 @@ impl AppleScriptProvider {
         // 目标 app 发事件。带 3s 进程级超时，避免权限弹窗无人应答时挂死。
         // AppleScript 字符串字面量需用双引号包裹应用名；serde_json::to_string
         // 产出合法 JSON 字符串（含转义），与脚本中其他处拼接 app_name 的口径一致。
-        let quoted = serde_json::to_string(&self.app_name)
-            .unwrap_or_else(|_| "\"Safari\"".to_string());
+        let quoted =
+            serde_json::to_string(&self.app_name).unwrap_or_else(|_| "\"Safari\"".to_string());
         let precheck_script = format!("tell application {quoted} to get name");
         let mut precheck = Command::new("osascript")
             .args(["-e", &precheck_script])

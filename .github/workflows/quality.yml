@@ -1,0 +1,112 @@
+name: Quality Gate
+
+# 主干质量门禁：fmt / clippy / test + 三平台编译检查。
+# 不参与打包发布（release.yml 负责），仅在 push main 与 PR 时拦截
+# 回归，避免"问题进主干后再补 fix(build)"的记录。
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-aut-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 静态检查与单测：Linux 上跑 fmt / clippy（-D warnings）/ test。
+  # clippy 与 test 需完整编译 tauri/webkit 传递链，复用 release.yml 的依赖清单。
+  lint:
+    name: fmt / clippy / test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Verify Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.0-dev \
+            libx11-dev \
+            libxi-dev \
+            libxdo-dev \
+            libxtst-dev \
+            patchelf
+
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        shell: bash
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        shell: bash
+        run: cargo test --locked
+
+  # 三平台编译检查：本地只编译当前 OS，#[cfg] 专属代码（macOS input_macos、
+  # Windows app_windows/ax_element、非 macOS recorder_nonmacos）必须靠 CI
+  # 各平台才能覆盖，杜绝跨平台 cfg 编译错误进主干。
+  build-check:
+    name: cargo check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+          - os: windows-latest
+          - os: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.0-dev \
+            libx11-dev \
+            libxi-dev \
+            libxdo-dev \
+            libxtst-dev \
+            patchelf
+
+      - name: Compile check
+        shell: bash
+        run: cargo check --all-targets --locked

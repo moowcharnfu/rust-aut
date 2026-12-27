@@ -588,7 +588,8 @@ fn validate_target(target: &Target) -> Result<()> {
     }
     for part in &target.path {
         // 空 role 的 path 片段无法参与匹配，回放必然定位失败，直接拒绝。
-        if part.role.is_empty() || part.role.len() > MAX_TARGET_FIELD_BYTES
+        if part.role.is_empty()
+            || part.role.len() > MAX_TARGET_FIELD_BYTES
             || part
                 .title
                 .as_ref()

@@ -329,6 +329,9 @@ async fn object_contains_point(
     ))
 }
 
+/// 递归搜索命中点对应的 AT-SPI 节点。参数为定位/录制流程的直接状态传递，
+/// 重构成结构体会改动热点递归路径，保持函数式更易阅读。
+#[allow(clippy::too_many_arguments)]
 async fn find_at_point(
     connection: &AccessibilityConnection,
     object: &ObjectRefOwned,

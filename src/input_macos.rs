@@ -250,8 +250,8 @@ fn wait_for_completion(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let slice = remaining.min(Duration::from_millis(100));
-        let slice_time = DispatchTime::try_from(slice)
-            .map_err(|_| anyhow!("macOS 主线程输入等待时间溢出"))?;
+        let slice_time =
+            DispatchTime::try_from(slice).map_err(|_| anyhow!("macOS 主线程输入等待时间溢出"))?;
         if completion.try_acquire(slice_time).is_ok() {
             return receiver.recv().context("macOS 主线程输入结果丢失")?;
         }
@@ -479,15 +479,14 @@ mod tests {
         let completion = DispatchSemaphore::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         let status = AtomicU8::new(REQUEST_PENDING);
-        let error =
-            wait_for_completion(
-                &completion,
-                receiver,
-                &status,
-                Instant::now(),
-                &AtomicBool::new(false),
-            )
-            .unwrap_err();
+        let error = wait_for_completion(
+            &completion,
+            receiver,
+            &status,
+            Instant::now(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("超时"));
         assert_eq!(status.load(Ordering::Acquire), REQUEST_EXPIRED);
         assert!(matches!(
@@ -574,14 +573,8 @@ mod tests {
         let completion = DispatchSemaphore::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         let status = AtomicU8::new(REQUEST_PENDING);
-        let error = wait_for_completion(
-            &completion,
-            receiver,
-            &status,
-            Instant::now(),
-            &stop,
-        )
-            .unwrap_err();
+        let error =
+            wait_for_completion(&completion, receiver, &status, Instant::now(), &stop).unwrap_err();
         assert!(error.to_string().contains("停止"));
         assert_eq!(status.load(Ordering::Acquire), REQUEST_EXPIRED);
         assert!(matches!(

@@ -788,43 +788,41 @@ fn start_recording(
         // runtime.operation 永久占用导致后续任务无法启动。panic 转为错误
         // 事件上报，finish 无条件执行。
         let fallback_path = result_path.clone();
-        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match result {
-                Ok(script) => match app_state.ensure_authorized(Path::new(&path)) {
-                    Ok(path) => match script.save(&path) {
-                        Ok(()) => RecordingResult {
-                            generation,
-                            script: Some(script),
-                            error: None,
-                            path: Some(result_path.clone()),
-                        },
-                        Err(error) => {
-                            app_state.dirty.store(true, Ordering::SeqCst);
-                            RecordingResult {
-                                generation,
-                                script: Some(script),
-                                error: Some(format!("保存脚本失败: {error:#}")),
-                                path: Some(result_path.clone()),
-                            }
-                        }
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match result {
+            Ok(script) => match app_state.ensure_authorized(Path::new(&path)) {
+                Ok(path) => match script.save(&path) {
+                    Ok(()) => RecordingResult {
+                        generation,
+                        script: Some(script),
+                        error: None,
+                        path: Some(result_path.clone()),
                     },
                     Err(error) => {
                         app_state.dirty.store(true, Ordering::SeqCst);
                         RecordingResult {
                             generation,
                             script: Some(script),
-                            error: Some(format!("保存脚本失败: {error}")),
+                            error: Some(format!("保存脚本失败: {error:#}")),
                             path: Some(result_path.clone()),
                         }
                     }
                 },
-                Err(error) => RecordingResult {
-                    generation,
-                    script: None,
-                    error: Some(format!("{error:#}")),
-                    path: Some(result_path),
-                },
-            }
+                Err(error) => {
+                    app_state.dirty.store(true, Ordering::SeqCst);
+                    RecordingResult {
+                        generation,
+                        script: Some(script),
+                        error: Some(format!("保存脚本失败: {error}")),
+                        path: Some(result_path.clone()),
+                    }
+                }
+            },
+            Err(error) => RecordingResult {
+                generation,
+                script: None,
+                error: Some(format!("{error:#}")),
+                path: Some(result_path),
+            },
         }))
         .unwrap_or_else(|_| RecordingResult {
             generation,
@@ -885,19 +883,17 @@ async fn start_replay(
         };
         // 同 start_recording：catch_unwind 保证 payload 构造 panic 时
         // finish 仍执行，runtime.operation 不会被永久占用。
-        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match result {
-                Ok(report) => ReplayEvent {
-                    generation,
-                    report: Some(report),
-                    error: None,
-                },
-                Err(error) => ReplayEvent {
-                    generation,
-                    report: None,
-                    error: Some(format!("{error:#}")),
-                },
-            }
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match result {
+            Ok(report) => ReplayEvent {
+                generation,
+                report: Some(report),
+                error: None,
+            },
+            Err(error) => ReplayEvent {
+                generation,
+                report: None,
+                error: Some(format!("{error:#}")),
+            },
         }))
         .unwrap_or_else(|_| ReplayEvent {
             generation,

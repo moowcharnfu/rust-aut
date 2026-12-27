@@ -130,9 +130,7 @@ fn record_events(
 ) -> Result<()> {
     use std::cell::RefCell;
     use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ToUnicode,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ToUnicode};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
         MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,

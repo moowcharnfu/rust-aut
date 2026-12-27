@@ -441,8 +441,7 @@ fn execute_step(
             // 冷启动窗口/AX 就绪超时属于系统等待预算，不随 --speed 压缩；
             // waitMs 为 0（手工脚本）时给 5s 兜底，避免立即超时。
             let launch_budget = if *wait_ms == 0 { 5_000 } else { *wait_ms };
-            let wait_ms =
-                Duration::from_millis(launch_budget).min(remaining_budget(deadline)?);
+            let wait_ms = Duration::from_millis(launch_budget).min(remaining_budget(deadline)?);
             let pid = app::launch(
                 app,
                 wait_ms.as_millis().min(u64::MAX as u128) as u64,
@@ -683,8 +682,10 @@ fn execute_step(
                 let steps = 10;
                 for step in 1..=steps {
                     let ratio = step as f64 / steps as f64;
-                    let x = (f64::from(start_x) + (f64::from(end_x) - f64::from(start_x)) * ratio).round() as i32;
-                    let y = (f64::from(start_y) + (f64::from(end_y) - f64::from(start_y)) * ratio).round() as i32;
+                    let x = (f64::from(start_x) + (f64::from(end_x) - f64::from(start_x)) * ratio)
+                        .round() as i32;
+                    let y = (f64::from(start_y) + (f64::from(end_y) - f64::from(start_y)) * ratio)
+                        .round() as i32;
                     enigo
                         .warp_cursor(x, y)
                         .map_err(|error| anyhow!("拖拽移动失败: {error}"))?;
@@ -1128,14 +1129,14 @@ fn execute_assert(
     // 被误当作“定位失败”而报错。
     enum AssertLocate {
         Pass(&'static str),
-        Located(Located),
+        Located(Box<Located>),
     }
     let located = (|| -> Result<AssertLocate> {
         for attempt in 0..3 {
             match locate(target, false, !strict, stop, deadline) {
                 Ok(LocateOutcome::Found(located)) => {
                     if exists {
-                        return Ok(AssertLocate::Located(located));
+                        return Ok(AssertLocate::Located(Box::new(located)));
                     }
                     // 负向断言：目标仍存在，等待其消失而不是立即失败。
                     if attempt < 2 {
@@ -1192,7 +1193,7 @@ fn execute_assert(
         let mut actual = ax::try_string_attr(&found.element, attribute)?;
         for attempt in 0..3 {
             check_replay_progress(stop, deadline)?;
-            if equals.is_none() || actual.as_deref() == equals.as_deref() {
+            if equals.is_none() || actual.as_deref() == equals {
                 break;
             }
             if attempt < 2 {
@@ -1299,7 +1300,8 @@ fn verify_press_point(
     deadline: Instant,
 ) -> Result<()> {
     check_replay_progress(stop, deadline)?;
-    let element = ax::hit_test(f64::from(x), f64::from(y))?.context("AXPress 命中点没有 AX 元素，拒绝点击")?;
+    let element = ax::hit_test(f64::from(x), f64::from(y))?
+        .context("AXPress 命中点没有 AX 元素，拒绝点击")?;
     if element.pid().context("读取 AXPress 命中点 PID 失败")? != pid {
         bail!("AXPress 命中点属于其他应用，拒绝点击");
     }
@@ -1377,15 +1379,13 @@ fn locate_for_click(
                 // 搜索预算耗尽（超时/超节点上限）是可自愈的瞬态：大页面 AX 树
                 // 惰性构建可能击穿单次 30s 预算，重试仍有机会命中；与"未找到"
                 // 同样进入重试循环，其余错误（权限/系统故障）直接上抛。
-                if ax::is_search_budget_error(&error) {
-                    if attempt < 4 {
-                        log::warn!(
-                            "AX 树搜索预算耗尽（第 {} 次尝试），退避后重试：{error:#}",
-                            attempt + 1
-                        );
-                        sleep_with_deadline(scaled_delay(200, options.speed), stop, deadline)?;
-                        continue;
-                    }
+                if ax::is_search_budget_error(&error) && attempt < 4 {
+                    log::warn!(
+                        "AX 树搜索预算耗尽（第 {} 次尝试），退避后重试：{error:#}",
+                        attempt + 1
+                    );
+                    sleep_with_deadline(scaled_delay(200, options.speed), stop, deadline)?;
+                    continue;
                 }
                 return Err(error);
             }
@@ -1451,7 +1451,8 @@ fn locate(
             let [x, y] = geo.map_point([x, y]);
             log::warn!(
                 "警告：未找到匹配元素 role={} title={:?}，回退到坐标 ({x:.1}, {y:.1})",
-                target.role, target.title
+                target.role,
+                target.title
             );
             return Ok(LocateOutcome::Fallback(Located {
                 pid,

@@ -419,7 +419,10 @@ impl ScriptBuilder {
         if event.at.elapsed() > Duration::from_secs(2) {
             // 事件过期只说明队列积压（前一步 AX 解析接近 2s 预算），丢弃单个
             // 事件保留已录步骤；终止整场录制会让用户几分钟成果全部丢失。
-            log::warn!("警告：录制事件已过期（积压 {:.1}s），已丢弃该事件", event.at.elapsed().as_secs_f64());
+            log::warn!(
+                "警告：录制事件已过期（积压 {:.1}s），已丢弃该事件",
+                event.at.elapsed().as_secs_f64()
+            );
             return Ok(());
         }
         // 非滚轮事件到达意味着一次滚动结束，先落盘滚轮缓冲再处理当前事件。
@@ -919,7 +922,9 @@ impl ScriptBuilder {
             self.has_secret_placeholder = false;
         }
         if self.secure_input && !self.warned_secure {
-            log::warn!("提示：检测到安全输入字段，将录制 typeSecret 占位；回放时需提供运行时密码。");
+            log::warn!(
+                "提示：检测到安全输入字段，将录制 typeSecret 占位；回放时需提供运行时密码。"
+            );
             self.warned_secure = true;
         }
         Ok(self.secure_input)
@@ -1017,7 +1022,9 @@ impl ScriptBuilder {
         let delay = self
             .previous_at
             .map(|previous| {
-                at.saturating_duration_since(previous).as_millis().min(crate::script::MAX_DELAY_MS as u128) as u64
+                at.saturating_duration_since(previous)
+                    .as_millis()
+                    .min(crate::script::MAX_DELAY_MS as u128) as u64
             })
             .unwrap_or(0);
         self.steps.push(Step {
@@ -1036,12 +1043,11 @@ impl ScriptBuilder {
             bail!("录制步骤超过上限 {}", crate::script::MAX_STEPS);
         }
         let delay = match (self.text_start, self.previous_at) {
-            (Some(start), Some(previous)) => {
-                start
-                    .saturating_duration_since(previous)
-                    .as_millis()
-                    .min(crate::script::MAX_DELAY_MS as u128) as u64
-            }
+            (Some(start), Some(previous)) => start
+                .saturating_duration_since(previous)
+                .as_millis()
+                .min(crate::script::MAX_DELAY_MS as u128)
+                as u64,
             _ => 0,
         };
         self.steps.push(Step {
@@ -1064,7 +1070,7 @@ impl ScriptBuilder {
         let contains_non_ascii_text = self
             .steps
             .iter()
-            .any(|step| matches!(&step.action, Action::TypeText { text } if text.chars().any(|c| !c.is_ascii())));
+            .any(|step| matches!(&step.action, Action::TypeText { text } if !text.is_ascii()));
         let contains_ascii_letter_text = self
             .steps
             .iter()
@@ -1436,7 +1442,9 @@ fn app_name_for_pid(pid: i32) -> Option<String> {
             return Some(sanitized);
         }
     }
-    crate::app::owner_name(pid).map(|name| sanitize_app_name(&name)).filter(|name| !name.is_empty())
+    crate::app::owner_name(pid)
+        .map(|name| sanitize_app_name(&name))
+        .filter(|name| !name.is_empty())
 }
 
 /// app.name 必须通过 Script::validate（非空、≤256B、不含 / \ 与控制字符）。
@@ -1445,15 +1453,10 @@ fn app_name_for_pid(pid: i32) -> Option<String> {
 fn sanitize_app_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|character| {
-            !character.is_control()
-                && !matches!(character, '/' | '\\' | '\0')
-        })
+        .filter(|character| !character.is_control() && !matches!(character, '/' | '\\' | '\0'))
         .collect();
     let truncated = crate::util::truncate_to_byte_limit(&cleaned, 256);
-    if truncated.chars().all(|character| character.is_whitespace())
-        || truncated.is_empty()
-    {
+    if truncated.chars().all(|character| character.is_whitespace()) || truncated.is_empty() {
         String::new()
     } else {
         truncated.trim().to_owned()

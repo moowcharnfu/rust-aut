@@ -141,7 +141,8 @@ pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
         let target = std::path::PathBuf::from(bundle_id);
         // 只限制为真实存在的绝对可执行文件路径，不要求目标进程已在运行，
         // 否则冷启动场景与 launch 的「未运行才启动」分支严格互斥、恒失败。
-        if !target.is_absolute() || !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
+        if !target.is_absolute()
+            || !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
         {
             bail!("app.bundleId 必须是存在的可执行文件绝对路径");
         }

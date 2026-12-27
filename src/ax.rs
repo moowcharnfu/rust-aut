@@ -509,10 +509,8 @@ fn truncate_element_info(mut info: ElementInfo) -> ElementInfo {
     info.help = truncate(info.help);
     info.window_title = truncate(info.window_title);
     for part in &mut info.path {
-        part.role = crate::util::truncate_to_byte_limit(
-            &part.role,
-            crate::script::MAX_TARGET_FIELD_BYTES,
-        );
+        part.role =
+            crate::util::truncate_to_byte_limit(&part.role, crate::script::MAX_TARGET_FIELD_BYTES);
         part.title = truncate(part.title.take());
     }
     info
