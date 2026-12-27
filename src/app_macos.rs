@@ -417,15 +417,14 @@ pub fn resolve_pid(app: &AppRef) -> Result<i32> {
                 (Some(_), None) => false,
                 _ => true,
             };
-            if !same_bundle || (!same_name && app.bundle_id.is_none()) {
-                bail!(
-                    "录制 PID {pid} 仍存在，但应用身份不匹配（期望 {:?}/{:?}，实际 {current_name:?}/{current_bundle:?}），拒绝改投其他实例",
-                    app.name,
-                    app.bundle_id
-                );
+            if same_bundle && (same_name || app.bundle_id.is_some()) {
+                // 身份匹配才复用旧 PID；身份不符说明 PID 已被系统复用给其他
+                // 进程，fall through 到下方按 bundleId/名称查找当前运行实例，
+                // 而非直接 bail 导致回放无法找到目标应用。
+                ensure_process_start(pid, app.process_start)?;
+                return Ok(pid);
             }
-            ensure_process_start(pid, app.process_start)?;
-            return Ok(pid);
+            // 身份不符：不在此 bail，继续用 bundle_id/名称查找当前运行实例。
         }
     }
     if let Some(identifier) = &app.bundle_id {

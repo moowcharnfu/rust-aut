@@ -1017,7 +1017,7 @@ impl ScriptBuilder {
         let delay = self
             .previous_at
             .map(|previous| {
-                at.saturating_duration_since(previous).as_millis().min(10_000) as u64
+                at.saturating_duration_since(previous).as_millis().min(crate::script::MAX_DELAY_MS as u128) as u64
             })
             .unwrap_or(0);
         self.steps.push(Step {
@@ -1040,7 +1040,7 @@ impl ScriptBuilder {
                 start
                     .saturating_duration_since(previous)
                     .as_millis()
-                    .min(10_000) as u64
+                    .min(crate::script::MAX_DELAY_MS as u128) as u64
             }
             _ => 0,
         };
@@ -1122,7 +1122,22 @@ pub fn record_with_stop(
                     };
                     let builder_result = (|| -> Result<Script> {
                         while let Ok(event) = receiver.recv() {
-                            builder.accept(event)?;
+                            if let Err(error) = builder.accept(event) {
+                                // 用户中断/停止导致的 accept 失败（等待焦点/密码
+                                // 焦点时收到停止信号）：落盘部分脚本返回，避免已录
+                                // 步骤随 builder 丢弃而全失。
+                                let interrupted = crate::util::interrupted()
+                                    || worker_cancel.load(Ordering::SeqCst)
+                                    || error.to_string().contains("用户中断");
+                                if interrupted {
+                                    return builder.finish(output_name).map_err(|finish_error| {
+                                        anyhow::anyhow!(
+                                            "用户中断，已保存中断前录制的脚本：{finish_error:#}"
+                                        )
+                                    });
+                                }
+                                return Err(error);
+                            }
                         }
                         builder.finish(output_name)
                     })();

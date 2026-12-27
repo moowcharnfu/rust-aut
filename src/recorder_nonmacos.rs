@@ -35,7 +35,23 @@ fn spawn_worker(output_name: Option<String>, stop: Arc<AtomicBool>) -> Result<Wo
                 };
                 let builder_result = (|| -> Result<Script> {
                     while let Ok(event) = receiver.recv() {
-                        builder.accept(event)?;
+                        if let Err(error) = builder.accept(event) {
+                            // 用户中断/停止导致的 accept 失败（如等待焦点时收到
+                            // 停止信号）：不应丢弃已录步骤。落盘部分脚本返回，
+                            // 把中断原因写入返回值，供上层区分"正常停止保存"
+                            // 与"真实错误丢弃"。
+                            let interrupted = crate::util::interrupted()
+                                || worker_stop.load(Ordering::SeqCst)
+                                || error.to_string().contains("用户中断");
+                            if interrupted {
+                                return builder.finish(output_name).map_err(|finish_error| {
+                                    anyhow::anyhow!(
+                                        "用户中断，已保存中断前录制的脚本：{finish_error:#}"
+                                    )
+                                });
+                            }
+                            return Err(error);
+                        }
                     }
                     builder.finish(output_name)
                 })();
@@ -87,7 +103,16 @@ pub fn record_with_stop(
     drop(sender);
     let script_result = worker.join().map_err(|_| anyhow!("录制工作线程异常退出"))?;
     let script = script_result?;
-    result?;
+    // hook 线程因用户中断返回 Err 是预期路径：此时脚本已由 worker 落盘保存，
+    // 不再用 result? 丢弃。仅对非中断的录制错误传播。
+    if let Err(error) = result {
+        if !(crate::util::interrupted()
+            || error.to_string().contains("用户中断")
+            || stop.load(Ordering::SeqCst))
+        {
+            return Err(error);
+        }
+    }
     let dropped_count = dropped.load(Ordering::Relaxed);
     if dropped_count > 0 {
         bail!("录制期间丢弃了 {dropped_count} 个事件，未生成可能不完整的脚本，请重试。")

@@ -510,15 +510,16 @@ pub fn resolve_pid(app: &AppRef) -> Result<i32> {
                 .as_ref()
                 .is_none_or(|expected| path.as_str() == expected.as_str());
             let same_name = executable_name(&path).eq_ignore_ascii_case(&app.name);
-            if !same_bundle || (!same_name && app.bundle_id.is_none()) {
-                bail!("录制 PID {pid} 仍存在，但应用身份不匹配，拒绝复用");
-            }
-            if let (Some(expected), Some(actual)) = (app.process_start, process_start(pid)) {
-                if expected != actual {
-                    bail!("录制 PID {pid} 的进程启动时间不匹配，拒绝复用");
+            // 旧 PID 身份不符说明 PID 已被系统复用给其他进程，fall through
+            // 到下方按 bundleId/名称查找当前运行的目标实例，而非直接 bail。
+            if same_bundle && (same_name || app.bundle_id.is_some()) {
+                if let (Some(expected), Some(actual)) = (app.process_start, process_start(pid)) {
+                    if expected != actual {
+                        bail!("录制 PID {pid} 的进程启动时间不匹配，拒绝复用");
+                    }
                 }
+                return Ok(pid);
             }
-            return Ok(pid);
         }
     }
     let apps = running_apps()?;

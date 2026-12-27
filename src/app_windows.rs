@@ -306,11 +306,15 @@ pub fn resolve_pid(app: &AppRef) -> Result<i32> {
                 .bundle_id
                 .as_ref()
                 .is_none_or(|expected| path.eq_ignore_ascii_case(expected));
-            if !same_bundle || (!same_name && app.bundle_id.is_none()) {
-                bail!("录制 PID {pid} 仍存在，但应用身份不匹配，拒绝复用");
+            if same_bundle && (same_name || app.bundle_id.is_some()) {
+                // 旧 PID 身份匹配才复用。身份不符说明 PID 已被系统复用给
+                // 其他进程，此时若直接 bail 会让回放无法改投当前运行的目标
+                // 应用实例，改为 fall through 到下方按 bundleId/名称查找。
+                ensure_process_start(pid, app.process_start)?;
+                return Ok(pid);
             }
-            ensure_process_start(pid, app.process_start)?;
-            return Ok(pid);
+        }
+    }
         }
     }
     let apps = running_apps()?;
