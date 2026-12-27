@@ -611,8 +611,11 @@ impl AXElement {
                     // 因此对这两个字段返回无值，匹配由 role/title/path 承担，与
                     // macOS/Windows 的稳定标识语义保持正交，避免跨平台脚本复用歧义。
                     "AXIdentifier" | "AXDOMIdentifier" => None,
-                    // AT-SPI 无独立 placeholder 属性，用 description 兜底。
-                    "AXPlaceholderValue" => Some(node.description().await?),
+                    // AT-SPI 无独立 placeholder 属性：若用 description 兜底，同一
+                    // 值会在 placeholder 与 description 两个字段重复硬过滤 + 重复
+                    // 加分（与 AXIdentifier/AXDOMIdentifier 曾重复计数的问题同源）。
+                    // 统一返回无值，匹配由 role/title/description/path 承担。
+                    "AXPlaceholderValue" => None,
                     "AXWindowTitle" => {
                         let mut current_ref = object.clone();
                         for _ in 0..32 {

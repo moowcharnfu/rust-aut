@@ -784,7 +784,11 @@ fn child_elements(
             Ok(elements) => elements,
             Err(error) => return Err(error).context("读取 AXChildren 失败"),
         };
-        if elements.len() != count {
+        // 数量取自 attribute_value_count（含 null 子节点），而 element_array_
+        // attribute_range 会过滤 null，故实际元素数恒 ≤ count。仅当实际数
+        // 超过 count（树在两次 get_children 之间增长，计数失效）才拒绝，
+        // 否则接受 null 被过滤后的更少数量，避免含 null 子节点直接中止 BFS。
+        if elements.len() > count {
             bail!("AXChildren 数量与读取结果不一致，无法安全确认目标");
         }
         return set_elements_timeout(elements);
