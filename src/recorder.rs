@@ -125,15 +125,6 @@ struct RawEvent {
     kind: RawKind,
 }
 
-#[derive(Clone, Copy)]
-struct ClickSnapshot {
-    at: Instant,
-    x: f64,
-    y: f64,
-    button: MouseButton,
-    flags: u64,
-}
-
 #[derive(Clone)]
 struct FocusSample {
     at: Instant,
@@ -388,7 +379,6 @@ struct ScriptBuilder {
     text: String,
     text_start: Option<Instant>,
     text_end: Option<Instant>,
-    last_click: Option<ClickSnapshot>,
     secure_identity: Option<FocusIdentity>,
     secure_input: bool,
     suppress_text: bool,
@@ -438,87 +428,18 @@ impl ScriptBuilder {
             } => {
                 if self.is_own_target(x, y)? {
                     self.flush_text()?;
-                    self.last_click = None;
                     self.secure_identity = None;
                     return Ok(());
                 }
-                if self.text.is_empty() && self.is_double_click(event.at, x, y, button, flags) {
-                    // 双击合并探测失败按"非双击"处理，落回下方单点重试循环；
-                    // 上抛会绕过该循环直接杀死整场录制。
-                    let second_target =
-                        match target_at_until(x, y, Instant::now() + Duration::from_secs(2)) {
-                            Ok(target) => target,
-                            Err(error) => {
-                                log::warn!("警告：双击目标解析失败，按两次单击处理：{error:#}");
-                                Target::default()
-                            }
-                        };
-                    let can_merge = self.steps.last().is_some_and(|step| match &step.action {
-                        Action::Click { target, .. } => {
-                            same_click_target(target, &second_target)
-                                && !is_secure_target(target)
-                                && !is_secure_target(&second_target)
-                        }
-                        _ => false,
-                    });
-                    if can_merge {
-                        if let Some(step) = self.steps.last_mut() {
-                            if let Action::Click { click_count, .. } = &mut step.action {
-                                // clickCount 校验上限为 20（script.rs validate）：
-                                // 达到上限后不再合并，落回新建 Click 步骤，避免整场
-                                // 录制在保存时因校验失败而作废。
-                                if *click_count >= 20 {
-                                    self.last_click = None;
-                                } else {
-                                    *click_count = click_count.saturating_add(1);
-                                    self.previous_at = Some(event.at);
-                                    self.last_click = Some(ClickSnapshot {
-                                        at: event.at,
-                                        x,
-                                        y,
-                                        button,
-                                        flags,
-                                    });
-                                    self.secure_identity = None;
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                    let merge_secret = self.steps.last().is_some_and(|step| {
-                        matches!(&step.action, Action::TypeSecret { target, .. } if target.as_ref().is_some_and(|target| same_click_target(target, &second_target)))
-                    }) && self.steps.get(self.steps.len().saturating_sub(2)).is_some_and(|step| {
-                        matches!(&step.action, Action::Click { target, .. } if same_click_target(target, &second_target))
-                    });
-                    if merge_secret {
-                        let click_index = self.steps.len().saturating_sub(2);
-                        if let Some(step) = self.steps.get_mut(click_index) {
-                            if let Action::Click { click_count, .. } = &mut step.action {
-                                // 同上：clickCount 达到 20 上限后不再合并。
-                                if *click_count >= 20 {
-                                    self.last_click = None;
-                                } else {
-                                    *click_count = click_count.saturating_add(1);
-                                    self.previous_at = Some(event.at);
-                                    self.last_click = Some(ClickSnapshot {
-                                        at: event.at,
-                                        x,
-                                        y,
-                                        button,
-                                        flags,
-                                    });
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
+                // 不再把间隔 ≤450ms 的两次点击合并成 clickCount=2：合并丢失真实
+                // 间隔，回放用固定 60ms 间隔重放，用户的两次慢单击（如 300ms 间隔，
+                // 本应是两次单击）会被重放成系统双击，语义失真。每次点击录成独立
+                // Click 步骤，真实间隔由 delay_ms 承载，回放按录制间隔自然重放。
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let mut warned_retry = false;
                 let target = loop {
                     if self.is_own_target(x, y)? {
                         self.flush_text()?;
-                        self.last_click = None;
                         self.secure_identity = None;
                         return Ok(());
                     }
@@ -538,7 +459,6 @@ impl ScriptBuilder {
                                     "警告：点击目标 ({x:.1}, {y:.1}) 解析超时，已跳过该次点击，保留此前录制的步骤。"
                                 );
                                 self.flush_text()?;
-                                self.last_click = None;
                                 self.secure_identity = None;
                                 return Ok(());
                             }
@@ -548,7 +468,6 @@ impl ScriptBuilder {
                 };
                 if target.app.as_ref().and_then(|app| app.pid) == Some(self.own_pid) {
                     self.flush_text()?;
-                    self.last_click = None;
                     self.secure_identity = None;
                     return Ok(());
                 }
@@ -558,7 +477,6 @@ impl ScriptBuilder {
                         self.warned_unsupported = true;
                     }
                     self.flush_text()?;
-                    self.last_click = None;
                     self.secure_identity = None;
                     return Ok(());
                 }
@@ -614,13 +532,6 @@ impl ScriptBuilder {
                         self.pending_secret_target = Some(target);
                     }
                 }
-                self.last_click = Some(ClickSnapshot {
-                    at: event.at,
-                    x,
-                    y,
-                    button,
-                    flags,
-                });
                 self.secure_identity = None;
             }
             RawKind::Key {
@@ -629,14 +540,12 @@ impl ScriptBuilder {
                 flags,
                 chars,
             } => {
-                self.last_click = None;
                 self.accept_key(key_code, raw_code, flags, chars, event.at)?;
             }
             RawKind::Scroll { direction, amount } => {
                 // 滚动打断打字：先落盘已输入文本，保证步骤时间顺序正确。
                 self.flush_text()?;
                 // 滚动使两次点击不连续，清空双击判定快照，避免误并双击。
-                self.last_click = None;
                 match self.scroll_direction {
                     Some(existing) if existing == direction => {
                         let merged = self.scroll_amount.saturating_add(amount);
@@ -657,7 +566,6 @@ impl ScriptBuilder {
             }
             #[cfg(any(target_os = "macos", test))]
             RawKind::Drag => {
-                self.last_click = None;
                 self.secure_identity = None;
             }
         }
@@ -711,22 +619,6 @@ impl ScriptBuilder {
                 Ok(false)
             }
         }
-    }
-
-    fn is_double_click(
-        &self,
-        at: Instant,
-        x: f64,
-        y: f64,
-        button: MouseButton,
-        flags: u64,
-    ) -> bool {
-        self.last_click.is_some_and(|previous| {
-            previous.button == button
-                && previous.flags == flags
-                && at.duration_since(previous.at) <= Duration::from_millis(450)
-                && (previous.x - x).hypot(previous.y - y) <= 4.0
-        })
     }
 
     fn accept_key(
