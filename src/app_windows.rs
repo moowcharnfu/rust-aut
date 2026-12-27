@@ -315,8 +315,6 @@ pub fn resolve_pid(app: &AppRef) -> Result<i32> {
             }
         }
     }
-        }
-    }
     let apps = running_apps()?;
     let mut matches = apps.iter().filter(|item| {
         if let Some(expected) = &app.bundle_id {
