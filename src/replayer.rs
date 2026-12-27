@@ -438,7 +438,11 @@ fn execute_step(
     check_replay_progress(stop, deadline)?;
     match &step.action {
         Action::Launch { app, wait_ms } => {
-            let wait_ms = scaled_delay(*wait_ms, options.speed).min(remaining_budget(deadline)?);
+            // 冷启动窗口/AX 就绪超时属于系统等待预算，不随 --speed 压缩；
+            // waitMs 为 0（手工脚本）时给 5s 兜底，避免立即超时。
+            let launch_budget = if *wait_ms == 0 { 5_000 } else { *wait_ms };
+            let wait_ms =
+                Duration::from_millis(launch_budget).min(remaining_budget(deadline)?);
             let pid = app::launch(
                 app,
                 wait_ms.as_millis().min(u64::MAX as u128) as u64,
@@ -471,14 +475,13 @@ fn execute_step(
                         let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
                         let x = round_coordinate(raw_x)?;
                         let y = round_coordinate(raw_y)?;
-                        verify_fallback_point(
-                            &located.target,
-                            located.pid,
-                            f64::from(x),
-                            f64::from(y),
-                            stop,
-                            deadline,
-                        )?;
+                        // AXPress 是后台 API，不产生真实光标位移，无需坐标回退
+                        // 级的完整硬过滤：按钮中心常被 AXStaticText/AXImage 子节点
+                        // 覆盖，对 hit_test 命中的子元素跑完整 target_matches 会
+                        // 连 AXPress 一起拒绝。只校验 PID + 命中点归属，元素身份
+                        // 由上游 locate 的完整评分保证；坐标点击路径仍走
+                        // verify_fallback_point 全量校验。
+                        verify_press_point(located.pid, x, y, stop, deadline)?;
                         element
                             .element
                             .perform_action("AXPress")
@@ -706,6 +709,7 @@ fn execute_step(
             *exists,
             attribute.as_deref(),
             equals.as_deref(),
+            options.strict,
             stop,
             deadline,
         ),
@@ -902,26 +906,43 @@ fn input_secret(
 ) -> Result<()> {
     // 密码输入的 AX 焦点身份查询在 Linux 是逐节点 D-Bus 遍历，逐字符全量
     // 验证会导致 N 字符密码产生 2N 次完整查询，长密码可能触发总 deadline。
-    // 用 SecretFocusGuard 节流：首尾必验，中间按 FOCUS_RECHECK_INTERVAL 节流，
-    // 每个字符仍保留 check_replay_progress 保证取消响应。安全窗口与文本输入
-    // 一致（约 500ms），焦点漂移会在下次节流窗口被捕获。
+    // 用 SecretFocusGuard 节流：首字符前后必验，此后按时间窗 + 字符数双阈值
+    // 强制全量验证（任一达到即验），保证未验证字符数有上限；每字符仍保留
+    // check_replay_progress 保证取消响应。
     let mut focus_guard = SecretFocusGuard::new();
     let mut chunk = Zeroizing::new(String::new());
+    let mut unverified_chars = 0_u32;
     for character in text.chars() {
+        // Tab/换行会被 enigo 转成按键（切焦点/提交表单），密码内容不允许出现；
+        // 在源头拒绝，避免后续字符被输入到未验证的非安全控件。
+        if matches!(character, '\t' | '\n' | '\r') {
+            bail!("运行时密码包含 Tab/换行控制字符，会切换焦点或提交表单，拒绝输入");
+        }
         check_replay_progress(stop, deadline)?;
         focus_guard.verify(target, pid, focus_point, stop, deadline)?;
         chunk.push(character);
         enigo.text(&chunk).context("输入运行时密码失败")?;
         chunk.clear();
+        unverified_chars += 1;
         check_replay_progress(stop, deadline)?;
         focus_guard.verify(target, pid, focus_point, stop, deadline)?;
+        if unverified_chars >= SECRET_MAX_UNVERIFIED_CHARS {
+            // 达到字符数上限强制全量验证，重置未验证计数。
+            verify_secret_focus(target, pid, focus_point, stop, deadline)?;
+            focus_guard.mark_verified();
+            unverified_chars = 0;
+        }
     }
     // 节流可能跳过最后一个字符后的复核，循环结束补一次全量焦点确认（首尾必验）。
     verify_secret_focus(target, pid, focus_point, stop, deadline)?;
     Ok(())
 }
 
-/// 密码输入期间的焦点守卫：首尾全量验证，中间按 FOCUS_RECHECK_INTERVAL 节流。
+/// 未验证窗口的字符数上限：超过即强制全量焦点验证。
+const SECRET_MAX_UNVERIFIED_CHARS: u32 = 8;
+
+/// 密码输入期间的焦点守卫：首字符前后全量验证，中间按 FOCUS_RECHECK_INTERVAL
+/// 节流并由调用方按 SECRET_MAX_UNVERIFIED_CHARS 强制补验。
 /// 与 InputFocusGuard 区别：密码字段的安全要求更高，首尾必做完整验证，
 /// 中间节流仅在距上次验证超过 FOCUS_RECHECK_INTERVAL 时才全量查询，
 /// 避免逐字符 AX 遍历的性能瓶颈。
@@ -932,6 +953,11 @@ struct SecretFocusGuard {
 impl SecretFocusGuard {
     fn new() -> Self {
         Self { last_verify: None }
+    }
+
+    /// 强制验证后同步守卫时间戳，避免下一次 verify 立即再次全量查询。
+    fn mark_verified(&mut self) {
+        self.last_verify = Some(Instant::now());
     }
 
     fn verify(
@@ -1078,6 +1104,7 @@ fn dry_run_step(
             *exists,
             attribute.as_deref(),
             equals.as_deref(),
+            options.strict,
             stop,
             deadline,
         ),
@@ -1089,12 +1116,13 @@ fn execute_assert(
     exists: bool,
     attribute: Option<&str>,
     equals: Option<&str>,
+    strict: bool,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<String> {
-    // 断言允许动态标题回退（identifier/domIdentifier 锚定，忽略 title/window_title
-    // 变化），浏览器导航后标题变化时仍能定位；并做有限次重试，覆盖元素尚未渲染
-    // 或 AX 树惰性构建的瞬态。dry-run/严格断言路径不受影响（不影响语义）。
+    // 非 strict 允许动态标题回退（identifier/domIdentifier 锚定，忽略
+    // title/window_title 变化），浏览器导航后标题变化时仍能定位；strict 下
+    // 保留完整 title/window_title 比对（find_best_for_assert_until）。
     // 断言定位结果的三态：直接通过（带通过文案，无需定位结果）或定位成功
     //（需继续属性校验）。两态共用同一返回类型，避免 exists=false 的通过路径
     // 被误当作“定位失败”而报错。
@@ -1104,14 +1132,29 @@ fn execute_assert(
     }
     let located = (|| -> Result<AssertLocate> {
         for attempt in 0..3 {
-            match locate(target, false, true, stop, deadline) {
-                Ok(LocateOutcome::Found(located)) => return Ok(AssertLocate::Located(located)),
-                Ok(LocateOutcome::NotFound) => {
+            match locate(target, false, !strict, stop, deadline) {
+                Ok(LocateOutcome::Found(located)) => {
+                    if exists {
+                        return Ok(AssertLocate::Located(located));
+                    }
+                    // 负向断言：目标仍存在，等待其消失而不是立即失败。
                     if attempt < 2 {
                         sleep_with_deadline(scaled_delay(150, 1.0), stop, deadline)?;
                         continue;
                     }
+                    return Err(AssertionMismatch(format!(
+                        "断言失败：期望不存在，实际存在，role={}",
+                        target.role
+                    ))
+                    .into());
+                }
+                Ok(LocateOutcome::NotFound) => {
                     if exists {
+                        // 正向断言：元素可能尚未渲染/AX 树惰性构建，做有限次重试。
+                        if attempt < 2 {
+                            sleep_with_deadline(scaled_delay(150, 1.0), stop, deadline)?;
+                            continue;
+                        }
                         return Err(AssertionMismatch(format!(
                             "断言失败：期望存在，实际不存在，role={}",
                             target.role
@@ -1133,25 +1176,30 @@ fn execute_assert(
     })()?;
 
     // 通过路径直接返回文案；定位成功才继续，此时 exists 必为 true（否则
-    // NotFound/AppNotFound 分支已返回 Pass）。
+    // Found 分支已在重试耗尽后返回失败）。
     let located = match located {
         AssertLocate::Pass(message) => return Ok(message.to_string()),
         AssertLocate::Located(located) => located,
     };
-    if !exists {
-        return Err(AssertionMismatch(format!(
-            "断言失败：期望不存在，实际存在，role={}",
-            target.role
-        ))
-        .into());
-    }
     if let Some(attribute) = attribute {
         let found = located.element.as_ref().context("断言目标缺少元素")?;
         if attribute == "AXValue" && is_secure_element(&found.element)? {
             bail!("拒绝读取安全输入字段的 AXValue");
         }
         check_replay_progress(stop, deadline)?;
-        let actual = ax::try_string_attr(&found.element, attribute)?;
+        // equals 比对做有限次重读：UI 异步刷新时首次读到的可能是旧值，
+        // 立即失败会把"等一下就一致"的断言误报。
+        let mut actual = ax::try_string_attr(&found.element, attribute)?;
+        for attempt in 0..3 {
+            check_replay_progress(stop, deadline)?;
+            if equals.is_none() || actual.as_deref() == equals.as_deref() {
+                break;
+            }
+            if attempt < 2 {
+                sleep_with_deadline(scaled_delay(150, 1.0), stop, deadline)?;
+                actual = ax::try_string_attr(&found.element, attribute)?;
+            }
+        }
         check_replay_progress(stop, deadline)?;
         if let Some(expected) = equals {
             if actual.as_deref() != Some(expected) {
@@ -1239,6 +1287,23 @@ fn target_geo(target: &Target, pid: i32, deadline: Instant) -> ax::GeoReference 
         Ok(application) => ax::geo_reference(&application, target, Some(deadline)),
         Err(_) => ax::GeoReference::default(),
     }
+}
+
+/// AXPress 前的轻量校验：命中点必须落在目标应用内（PID 一致）且存在 AX 元素。
+/// 完整 Target 硬过滤由 locate 评分承担；这里只拦截"坐标已漂移到别的应用"。
+fn verify_press_point(
+    pid: i32,
+    x: i32,
+    y: i32,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    check_replay_progress(stop, deadline)?;
+    let element = ax::hit_test(f64::from(x), f64::from(y))?.context("AXPress 命中点没有 AX 元素，拒绝点击")?;
+    if element.pid().context("读取 AXPress 命中点 PID 失败")? != pid {
+        bail!("AXPress 命中点属于其他应用，拒绝点击");
+    }
+    Ok(())
 }
 
 fn verify_fallback_point(

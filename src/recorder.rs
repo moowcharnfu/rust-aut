@@ -417,7 +417,10 @@ struct ScriptBuilder {
 impl ScriptBuilder {
     fn accept(&mut self, event: RawEvent) -> Result<()> {
         if event.at.elapsed() > Duration::from_secs(2) {
-            bail!("录制事件已过期，拒绝写入可能错位的脚本");
+            // 事件过期只说明队列积压（前一步 AX 解析接近 2s 预算），丢弃单个
+            // 事件保留已录步骤；终止整场录制会让用户几分钟成果全部丢失。
+            log::warn!("警告：录制事件已过期（积压 {:.1}s），已丢弃该事件", event.at.elapsed().as_secs_f64());
+            return Ok(());
         }
         // 非滚轮事件到达意味着一次滚动结束，先落盘滚轮缓冲再处理当前事件。
         if !matches!(event.kind, RawKind::Scroll { .. }) {
@@ -437,8 +440,16 @@ impl ScriptBuilder {
                     return Ok(());
                 }
                 if self.text.is_empty() && self.is_double_click(event.at, x, y, button, flags) {
+                    // 双击合并探测失败按"非双击"处理，落回下方单点重试循环；
+                    // 上抛会绕过该循环直接杀死整场录制。
                     let second_target =
-                        target_at_until(x, y, Instant::now() + Duration::from_secs(2))?;
+                        match target_at_until(x, y, Instant::now() + Duration::from_secs(2)) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                log::warn!("警告：双击目标解析失败，按两次单击处理：{error:#}");
+                                Target::default()
+                            }
+                        };
                     let can_merge = self.steps.last().is_some_and(|step| match &step.action {
                         Action::Click { target, .. } => {
                             same_click_target(target, &second_target)
@@ -590,8 +601,14 @@ impl ScriptBuilder {
                     event.at,
                 )?;
                 if let Some(target) = secret_target {
+                    // 占位推迟到首个字符键时写入（accept_key 的 pending 分支）：
+                    // 点击即写会让"只点一下不打字""点完先退格编辑"两种场景产生
+                    // 错序步骤（TypeSecret 先于退格，或多余占位）。
                     if !duplicate_secret_target {
-                        self.push_secret_placeholder(target, event.at)?;
+                        self.has_secret_placeholder = false;
+                        self.suppress_text = true;
+                        self.suppressed_identity = self.secure_identity.clone();
+                        self.pending_secret_target = Some(target);
                     }
                 }
                 self.last_click = Some(ClickSnapshot {
@@ -648,13 +665,23 @@ impl ScriptBuilder {
     fn flush_scroll(&mut self) -> Result<()> {
         if let (Some(direction), Some(at)) = (self.scroll_direction, self.scroll_at) {
             if self.scroll_amount > 0 {
-                self.push_action(
-                    Action::Scroll {
-                        direction: Some(direction.to_string()),
-                        amount: self.scroll_amount,
-                    },
-                    at,
-                )?;
+                if !self.has_anchor {
+                    // 开场滚动发生在任何点击/启动之前，无法确定归属应用。
+                    // 无锚点 Scroll 会让 Script::validate 拒绝整场录制，故先尽力
+                    // 从焦点样本补锚点，补不到就跳过该滚动（不丢弃已录步骤）。
+                    let _ = self.ensure_sampled_anchor(at);
+                }
+                if self.has_anchor {
+                    self.push_action(
+                        Action::Scroll {
+                            direction: Some(direction.to_string()),
+                            amount: self.scroll_amount,
+                        },
+                        at,
+                    )?;
+                } else {
+                    log::warn!("警告：滚动发生在任何点击/启动之前，无法确定目标应用，已跳过该滚动");
+                }
             }
             self.scroll_direction = None;
             self.scroll_amount = 0;
@@ -664,10 +691,23 @@ impl ScriptBuilder {
     }
 
     fn is_own_target(&self, x: f64, y: f64) -> Result<bool> {
-        let Some(element) = ax::hit_test(x, y)? else {
-            return Ok(false);
+        // hit_test 瞬时错误按"非自身窗口"处理：下游 target_at_until 的重试
+        // 循环会再次解析并兜底，这里出错上抛会绕过重试杀死整场录制。
+        let element = match ax::hit_test(x, y) {
+            Ok(Some(element)) => element,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                log::warn!("警告：自身窗口命中检测失败，按非自身窗口处理：{error:#}");
+                return Ok(false);
+            }
         };
-        Ok(element.pid()? == self.own_pid)
+        match element.pid() {
+            Ok(pid) => Ok(pid == self.own_pid),
+            Err(error) => {
+                log::warn!("警告：命中元素 PID 读取失败，按非自身窗口处理：{error:#}");
+                Ok(false)
+            }
+        }
     }
 
     fn is_double_click(
@@ -706,21 +746,34 @@ impl ScriptBuilder {
         let key = linux_special_key(key_code);
         #[cfg(not(target_os = "linux"))]
         let key = special_key(key_code);
+        // 待定安全字段的首个输入是空格：空格属于密码内容，走下方字符路径
+        // （确认焦点、落占位、抑制），不作为独立 Key 步骤记录。
+        let pending_secret_space = self.pending_secret_target.is_some() && key == Some("space");
         if let Some(key) = key {
-            if !self.missing_secret_placeholder {
-                self.suppress_text = false;
-                self.suppressed_identity = None;
-                self.pending_secret_target = None;
+            if !pending_secret_space {
+                if matches!(key, "tab" | "return" | "escape") {
+                    // 导航/提交键离开安全字段：放弃待定占位并结束抑制，键照常记录。
+                    self.pending_secret_target = None;
+                    self.suppress_text = false;
+                    self.suppressed_identity = None;
+                } else if self.suppress_text
+                    && self.pending_secret_target.is_none()
+                    && !self.missing_secret_placeholder
+                {
+                    // 已在安全字段内（占位已写）：退格/方向键等编辑键属于密码内容
+                    // 编辑，记录成 Key 会让回放"先填密码再删改"，整体抑制不记录。
+                    return Ok(());
+                }
+                self.ensure_sampled_anchor(at)?;
+                self.push_action(
+                    Action::Key {
+                        key: key.to_owned(),
+                        modifiers,
+                    },
+                    at,
+                )?;
+                return Ok(());
             }
-            self.ensure_sampled_anchor(at)?;
-            self.push_action(
-                Action::Key {
-                    key: key.to_owned(),
-                    modifiers,
-                },
-                at,
-            )?;
-            return Ok(());
         }
         let secure = if let Some(target) = self.pending_secret_target.take() {
             #[cfg(test)]
@@ -734,11 +787,16 @@ impl ScriptBuilder {
             #[cfg(not(test))]
             let identity = self.wait_for_secret_focus(&target)?;
             self.secure_identity = Some(identity);
-            self.suppressed_identity = self.secure_identity.clone();
-            self.suppress_text = true;
             if self.missing_secret_placeholder {
                 bail!("检测到安全字段输入，但无法生成密码占位，拒绝保存不完整脚本");
             }
+            // 占位推迟到首个输入键时写入一次：步骤顺序为 Click →（编辑键）→
+            // TypeSecret，回放语义"清场后填密码"成立；点击不打字不再产生多余占位。
+            // 守卫防重复：push_secret_placeholder 已写入时不再追加。
+            if !self.has_secret_placeholder {
+                self.push_secret_placeholder(target, at)?;
+            }
+            self.pending_secret_target = None;
             true
         } else {
             self.ensure_not_secure(at)?
@@ -1017,13 +1075,19 @@ impl ScriptBuilder {
                  可能是拼音或罗马字而非最终文本，请人工核对该段文本后再回放。"
             );
         }
-        Ok(Script {
+        let script = Script {
             version: SCRIPT_VERSION,
             name,
             platform: Some(std::env::consts::OS.to_owned()),
             recorded_at: now_millis(),
             steps: self.steps,
-        })
+        };
+        // 不在这里重复 Script::validate()：保存链路（main/desktop）已调用
+        // script.save()，其内部即 validate()。录制端与 validate 的口径漂移
+        // （开场无锚点 Scroll、bundleId 字符集、超长字段、AXUnknown）已各自在
+        // 产出处修复（flush_scroll / validate_launch_ref_format /
+        // truncate_element_info / target_at_until），保存期由 validate 兜底。
+        Ok(script)
     }
 }
 
@@ -1344,12 +1408,41 @@ fn secret_key(target: &Target) -> Option<String> {
 }
 
 /// 反解进程的可显示名称：优先 LaunchServices 的本地化名，退化到应用元素的 AXTitle。
+/// 标题清洗后为空（全是路径分隔符/控制字符）时回退可执行文件名。
 fn app_name_for_pid(pid: i32) -> Option<String> {
-    crate::app::localized_name(pid).or_else(|| {
+    let name = crate::app::localized_name(pid).or_else(|| {
         ax::from_pid(pid)
             .ok()
             .and_then(|app| ax::string_attr(&app, ax::TITLE))
-    })
+    });
+    if let Some(name) = name {
+        let sanitized = sanitize_app_name(&name);
+        if !sanitized.is_empty() {
+            return Some(sanitized);
+        }
+    }
+    crate::app::owner_name(pid).map(|name| sanitize_app_name(&name)).filter(|name| !name.is_empty())
+}
+
+/// app.name 必须通过 Script::validate（非空、≤256B、不含 / \ 与控制字符）。
+/// Linux 的 localized_name 返回窗口标题（可能含路径、日期、URL），macOS 的
+/// AXTitle 兜底同样可能超长；清洗失败的标题丢弃，交由调用方回退其他来源。
+fn sanitize_app_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(character, '/' | '\\' | '\0')
+        })
+        .collect();
+    let truncated = crate::util::truncate_to_byte_limit(&cleaned, 256);
+    if truncated.chars().all(|character| character.is_whitespace())
+        || truncated.is_empty()
+    {
+        String::new()
+    } else {
+        truncated.trim().to_owned()
+    }
 }
 
 fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
@@ -1367,6 +1460,11 @@ fn target_at_until(x: f64, y: f64, deadline: Instant) -> Result<Target> {
             let info = ax::element_info_until(&element, Some(deadline))?;
             if info.path_truncated {
                 bail!("点击目标祖先路径不完整，拒绝生成回放必失败的脚本");
+            }
+            // role 读取失败被兜底成 AXUnknown，而 Script::validate 拒绝该 role；
+            // 上抛错误走调用方的"跳过该次点击"重试路径，避免录完保存必败。
+            if info.role == "AXUnknown" {
+                bail!("点击目标 role 读取失败（AXUnknown），拒绝生成无法保存的脚本");
             }
             // Windows HWND 型控件的 AutomationId 是控件窗口句柄的十进制字符串，
             // 每个进程实例都不同；写入 target 会让跨进程回放的 AX 主路径与坐标
@@ -1668,13 +1766,16 @@ mod tests {
     }
 
     #[test]
-    fn stale_events_are_rejected() {
+    fn stale_events_are_dropped_without_aborting() {
+        // P1-1：队列积压导致的过期事件只丢弃单个事件，保留已录步骤，
+        // 不再上抛错误杀死整场录制。对照组：不丢弃会让 accept 返回 Err。
         let mut builder = ScriptBuilder::default();
         let result = builder.accept(RawEvent {
             at: Instant::now() - Duration::from_secs(3),
             kind: RawKind::Drag,
         });
-        assert!(result.is_err());
+        assert!(result.is_ok(), "过期事件应被丢弃而非报错");
+        assert!(builder.steps.is_empty());
     }
 
     #[test]

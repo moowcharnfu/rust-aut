@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -305,11 +305,6 @@ pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
         }
         if std::path::Path::new(bundle_id).is_absolute()
             && std::fs::metadata(bundle_id).is_ok_and(|metadata| metadata.is_file())
-            && running_apps().ok().is_some_and(|apps| {
-                apps.iter().any(|running| {
-                    executable_path(running.pid).is_some_and(|path| path == bundle_id)
-                })
-            })
         {
             return Ok(LaunchTarget::Executable(bundle_id.to_owned()));
         }
@@ -317,7 +312,7 @@ pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
         if app.name.ends_with(".desktop") && app.name == entry && validate_desktop_entry(entry)? {
             return Ok(LaunchTarget::DesktopEntry(entry.to_owned()));
         }
-        bail!("app.bundleId 必须是录制时运行中应用的可执行文件路径");
+        bail!("app.bundleId 必须是存在的可执行文件绝对路径");
     }
     let name = app.name.as_str();
     if name.contains('\0') {
@@ -437,7 +432,6 @@ fn activate_connected(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant
 
 struct LaunchGuard {
     child: Option<Child>,
-    armed: bool,
 }
 
 impl LaunchGuard {
@@ -445,12 +439,10 @@ impl LaunchGuard {
         command.process_group(0);
         Ok(Self {
             child: Some(command.spawn().context("启动应用失败")?),
-            armed: true,
         })
     }
 
     fn disarm(&mut self) {
-        self.armed = false;
         if let Some(child) = self.child.take() {
             track_launched_child(child);
         }
@@ -459,25 +451,9 @@ impl LaunchGuard {
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        let pid = child.id() as i32;
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        // 启动等待超时只放弃等待，不杀刚启动的用户应用进程组；仍把子进程句柄
+        // 交给 reaper 后台回收，防止应用退出后残留僵尸进程。
+        self.disarm();
     }
 }
 

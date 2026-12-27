@@ -10,7 +10,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
-    UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_ListControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
     UIA_E_ELEMENTNOTAVAILABLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -196,42 +201,43 @@ fn role_name(element: &IUIAutomationElement) -> Result<String, AXError> {
     if password.as_ref().is_ok_and(|value| value.as_bool()) {
         return Ok("AXSecureTextField".to_owned());
     }
-    if control_type.0 == 50004 {
+    if control_type == UIA_EditControlTypeId {
         let _ = password?;
         return Ok("AXTextField".to_owned());
     }
+    // 统一引用官方 UIA_CONTROLTYPE_ID 常量，禁止再写裸数字（原表 50003 ComboBox
+    // 被写成 AXRadioButton、50007 ListItem 写成 AXImage、50005 Hyperlink 写成
+    // AXDocument、50037 TitleBar 写成 AXTab）；role 字符串与 macOS/Linux 对齐。
     Ok(if control_type == UIA_ButtonControlTypeId {
         "AXButton"
     } else if control_type == UIA_WindowControlTypeId {
         "AXWindow"
-    } else if control_type.0 == 50020 {
-        "AXText"
-    } else if control_type.0 == 50008 {
+    } else if control_type == UIA_TextControlTypeId {
+        "AXStaticText"
+    } else if control_type == UIA_ListControlTypeId {
         "AXList"
-    } else if control_type.0 == 50025 {
-        "AXGroup"
-    } else if control_type.0 == 50002 {
+    } else if control_type == UIA_CheckBoxControlTypeId {
         "AXCheckBox"
-    } else if control_type.0 == 50003 {
+    } else if control_type == UIA_ComboBoxControlTypeId {
+        "AXComboBox"
+    } else if control_type == UIA_RadioButtonControlTypeId {
         "AXRadioButton"
-    } else if control_type.0 == 50011 {
+    } else if control_type == UIA_MenuItemControlTypeId {
         "AXMenuItem"
-    } else if control_type.0 == 50010 {
+    } else if control_type == UIA_MenuControlTypeId {
         "AXMenu"
-    } else if control_type.0 == 50007 {
+    } else if control_type == UIA_MenuBarControlTypeId {
+        "AXMenuBar"
+    } else if control_type == UIA_ImageControlTypeId {
         "AXImage"
-    } else if control_type.0 == 50005 {
-        "AXDocument"
-    } else if control_type.0 == 50033 {
-        "AXGroup"
-    } else if control_type.0 == 50037 {
+    } else if control_type == UIA_HyperlinkControlTypeId {
+        "AXLink"
+    } else if control_type == UIA_TabItemControlTypeId {
         "AXTab"
-    } else if control_type.0 == 50019 {
-        "AXTab"
-    } else if control_type.0 == 50030 {
+    } else if control_type == UIA_TabControlTypeId {
+        "AXTabGroup"
+    } else if control_type == UIA_DocumentControlTypeId {
         "AXDocument"
-    } else if control_type.0 == 50029 {
-        "AXGroup"
     } else {
         "AXGroup"
     }

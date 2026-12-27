@@ -37,6 +37,24 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// 截断到字节上限且不切断 UTF-8 多字节字符；截断结果全为空白时返回空串，
+/// 由调用方按"无值"语义处理（与 schema 对空字段的拒绝口径一致）。
+pub fn truncate_to_byte_limit(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = value[..end].to_owned();
+    if truncated.chars().all(|character| character.is_whitespace()) {
+        String::new()
+    } else {
+        truncated
+    }
+}
+
 pub fn install_interrupt_handler() -> Result<()> {
     ctrlc::set_handler(move || INTERRUPTED.store(true, Ordering::SeqCst))
         .map_err(|error| anyhow::anyhow!("注册 Ctrl+C 处理器失败: {error}"))

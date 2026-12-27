@@ -179,6 +179,7 @@ pub struct Target {
 /// 录制时目标所在顶层窗口的几何范围，用于把 `point` 还原到当前窗口尺寸。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct WindowFrame {
     pub origin: [f64; 2],
     pub size: [f64; 2],
@@ -203,6 +204,7 @@ pub struct AppRef {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct PathPart {
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +323,7 @@ impl Script {
             match &step.action {
                 Action::Launch { app, wait_ms } => {
                     validate_app_ref(app).with_context(|| format!("步骤 {number}"))?;
-                    validate_launch_ref_format(app)
+                    validate_launch_ref_format(app, self.platform.as_deref())
                         .with_context(|| format!("步骤 {number} 的 launch 应用格式无效"))?;
                     if *wait_ms > MAX_DELAY_MS {
                         bail!("步骤 {number} 的 launch waitMs 超过上限 {MAX_DELAY_MS}");
@@ -360,8 +362,11 @@ impl Script {
                     );
                 }
                 Action::TypeText { text } => {
-                    if text.len() > MAX_TEXT_BYTES {
-                        bail!("步骤 {number} 的文本超过 {MAX_TEXT_BYTES} 字节");
+                    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                        bail!("步骤 {number} 的文本为空或超过 {MAX_TEXT_BYTES} 字节");
+                    }
+                    if text.contains('\0') {
+                        bail!("步骤 {number} 的文本包含空字符，拒绝保存不可回放的脚本");
                     }
                 }
                 Action::TypeSecret { key, target } => {
@@ -582,13 +587,14 @@ fn validate_target(target: &Target) -> Result<()> {
         }
     }
     for part in &target.path {
-        if part.role.len() > MAX_TARGET_FIELD_BYTES
+        // 空 role 的 path 片段无法参与匹配，回放必然定位失败，直接拒绝。
+        if part.role.is_empty() || part.role.len() > MAX_TARGET_FIELD_BYTES
             || part
                 .title
                 .as_ref()
                 .is_some_and(|title| title.len() > MAX_TARGET_FIELD_BYTES)
         {
-            bail!("target.path 字段超过 {MAX_TARGET_FIELD_BYTES} 字节上限");
+            bail!("target.path 字段无效或超过 {MAX_TARGET_FIELD_BYTES} 字节上限");
         }
     }
     if target
@@ -648,19 +654,21 @@ fn validate_app_ref(app: &AppRef) -> Result<()> {
 /// 与 validate_app_ref 区分：本函数校验 bundle_id 字符集，保证脚本在任何
 /// 时刻、任何机器上校验结果一致（纯函数，无副作用）。
 /// macOS 的 bundle_id 是反向域名（alphanumeric/.-_），非 macOS 平台录制时
-/// bundle_id = 可执行文件绝对路径，因此按平台放宽字符集；路径合法性仍由
+/// bundle_id = 可执行文件绝对路径，因此按脚本声明的 platform（而非当前宿主机 OS，
+/// 避免在 macOS 上加载含 \ 和 : 的 Windows 脚本被误拒）放宽字符集；路径合法性仍由
 /// 回放期 launch_target 的绝对路径/运行中匹配校验保证。
-fn validate_launch_ref_format(app: &AppRef) -> Result<()> {
+fn validate_launch_ref_format(app: &AppRef, platform: Option<&str>) -> Result<()> {
     validate_app_ref(app)?;
     if let Some(bundle_id) = app.bundle_id.as_deref() {
-        let allowed = match std::env::consts::OS {
+        let allowed = match platform.unwrap_or(std::env::consts::OS) {
             "macos" => |character: char| {
                 character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '/')
             },
-            // Windows/Linux 录制产物的 bundle_id 是可执行路径：允许 \ : 空格
+            // Windows/Linux 录制产物的 bundle_id 是可执行路径：
+            // 允许 \ : 空格 括号（Program Files (x86)）与非 ASCII（中文用户名目录）；
+            // 启动走 Command::new 不经 shell，仅需排除控制字符与文件名保留字符。
             _ => |character: char| {
-                character.is_ascii_alphanumeric()
-                    || matches!(character, '.' | '-' | '_' | '/' | '\\' | ':' | ' ')
+                !character.is_control() && !matches!(character, '"' | '<' | '>' | '|' | '*' | '?')
             },
         };
         if bundle_id.contains('\0') || !bundle_id.chars().all(allowed) {

@@ -21,7 +21,7 @@ pub struct AppNotFound {
 pub(crate) fn wait_for_ax_ready(pid: i32, stop: &AtomicBool, deadline: Instant) -> Result<i32> {
     let mut last_error = None;
     loop {
-        check_progress(stop, deadline)?;
+        check_stop(stop)?;
         let ready = (|| -> Result<bool> {
             let element = crate::ax::from_pid(pid)?;
             let role = crate::ax::try_string_attr(&element, crate::ax::ROLE)?;
@@ -44,10 +44,17 @@ pub(crate) fn wait_for_ax_ready(pid: i32, stop: &AtomicBool, deadline: Instant) 
     }
 }
 
-pub(crate) fn check_progress(stop: &AtomicBool, deadline: Instant) -> Result<()> {
+/// 只检查停止/中断标志；超时由调用方按自身预算报错，避免局部启动预算耗尽
+/// 被误报成「回放总运行时间超过一小时上限」。
+pub(crate) fn check_stop(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::SeqCst) || crate::util::interrupted() {
         bail!("用户中断");
     }
+    Ok(())
+}
+
+pub(crate) fn check_progress(stop: &AtomicBool, deadline: Instant) -> Result<()> {
+    check_stop(stop)?;
     if Instant::now() >= deadline {
         bail!("回放总运行时间超过一小时上限");
     }

@@ -21,35 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{AppNotFound, RunningApp};
 use crate::script::AppRef;
 
-/// 用 taskkill /T /F 杀整个进程树，避免 launch 超时后残留子孙进程。
-/// 仅杀直接子进程会遗留应用派生的子进程，进程组清理更安全。
-/// 使用 SystemRoot\System32 绝对路径，避免 PATH 劫持同名可执行文件。
-fn kill_process_tree(pid: i32) {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let executable = system_root.join("System32").join("taskkill.exe");
-    let mut killer = Command::new(executable);
-    crate::session::sanitize_browser_command(&mut killer);
-    if let Ok(mut killer) = killer
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if killer.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = killer.kill();
-        let _ = killer.wait();
-    }
-}
-
 unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
     let windows = &mut *(parameter.0 as *mut Vec<HWND>);
     if IsWindowVisible(hwnd).as_bool() {
@@ -168,14 +139,11 @@ pub fn launch_target(app: &AppRef) -> Result<LaunchTarget> {
     if let Some(bundle_id) = app.bundle_id.as_deref() {
         encode_argument(bundle_id)?;
         let target = std::path::PathBuf::from(bundle_id);
-        if !target.is_absolute()
-            || !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
-            || !running_apps()?.iter().any(|running| {
-                executable_path(running.pid)
-                    .is_some_and(|path| path.eq_ignore_ascii_case(bundle_id))
-            })
+        // 只限制为真实存在的绝对可执行文件路径，不要求目标进程已在运行，
+        // 否则冷启动场景与 launch 的「未运行才启动」分支严格互斥、恒失败。
+        if !target.is_absolute() || !std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
         {
-            bail!("app.bundleId 必须是录制时运行中应用的可执行文件路径");
+            bail!("app.bundleId 必须是存在的可执行文件绝对路径");
         }
         return Ok(LaunchTarget::Executable(bundle_id.to_owned()));
     }
@@ -258,10 +226,8 @@ pub fn launch(
         let pid = child.id() as i32;
         if executable_path(pid).is_some() {
             loop {
-                if let Err(error) = super::check_progress(stop, replay_deadline) {
-                    kill_process_tree(pid);
-                    return Err(error);
-                }
+                // 超时/中断只停止等待并返回错误，不杀已启动的用户应用进程树。
+                super::check_progress(stop, replay_deadline)?;
                 if visible_windows()
                     .iter()
                     .any(|window| pid_for_hwnd(*window) == pid)
@@ -269,18 +235,14 @@ pub fn launch(
                     return super::wait_for_ax_ready(pid, stop, deadline);
                 }
                 if child.try_wait().context("检查启动进程失败")?.is_some() {
-                    // 启动进程已自行退出（启动器或崩溃），PID 可能被复用，
-                    // 不再对旧 PID 发 taskkill。
+                    // 启动进程已自行退出（启动器或崩溃），PID 可能被复用。
                     break;
                 }
                 if Instant::now() >= deadline {
-                    kill_process_tree(pid);
                     bail!("等待应用窗口启动超时，PID={pid}");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-        } else {
-            kill_process_tree(pid);
         }
     }
     loop {

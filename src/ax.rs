@@ -110,8 +110,6 @@ pub fn has_secure_semantics(values: &[&str]) -> bool {
             "passcode",
             "passphrase",
             "secret",
-            "pin",
-            "otp",
             "one-time",
             "one time",
             "verification code",
@@ -136,6 +134,10 @@ pub fn has_secure_semantics(values: &[&str]) -> bool {
         ]
         .iter()
         .any(|keyword| value.contains(keyword))
+            // pin/otp 必须整词命中：无边界子串会让 Shipping/Shopping 命中 pin、
+            // "capital" 命中 otp，把普通按钮/标签误判成密码框。
+            || value.split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|word| matches!(word, "pin" | "otp"))
     })
 }
 
@@ -468,7 +470,7 @@ fn element_info_with(
     check_ax_progress_or_stop(deadline, stop)?;
     let size = reader.size(element)?;
     check_ax_progress_or_stop(deadline, stop)?;
-    Ok(ElementInfo {
+    let info = ElementInfo {
         subrole,
         role_description,
         title,
@@ -483,7 +485,37 @@ fn element_info_with(
         path,
         path_truncated,
         role,
-    })
+    };
+    // 统一截断：录制端与回放端共用 element_info_*，两边比对同一份截断后的值，
+    // 避免超长 AX 属性（如网页标题/URL）录制后保存校验必拒、回放定位必然失配。
+    Ok(truncate_element_info(info))
+}
+
+/// 按 char 边界截断到 MAX_TARGET_FIELD_BYTES，保证 serde/validate 的字节上限成立。
+fn truncate_element_info(mut info: ElementInfo) -> ElementInfo {
+    let truncate = |value: Option<String>| -> Option<String> {
+        value.map(|value| {
+            crate::util::truncate_to_byte_limit(&value, crate::script::MAX_TARGET_FIELD_BYTES)
+        })
+    };
+    info.role = crate::util::truncate_to_byte_limit(&info.role, 128);
+    info.subrole = truncate(info.subrole);
+    info.role_description = truncate(info.role_description);
+    info.title = truncate(info.title);
+    info.identifier = truncate(info.identifier);
+    info.description = truncate(info.description);
+    info.placeholder = truncate(info.placeholder);
+    info.dom_identifier = truncate(info.dom_identifier);
+    info.help = truncate(info.help);
+    info.window_title = truncate(info.window_title);
+    for part in &mut info.path {
+        part.role = crate::util::truncate_to_byte_limit(
+            &part.role,
+            crate::script::MAX_TARGET_FIELD_BYTES,
+        );
+        part.title = truncate(part.title.take());
+    }
+    info
 }
 
 /// 属性读取检查点：既检查时间预算，也检查停止标志。定位搜索在单节点全量

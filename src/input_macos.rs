@@ -157,14 +157,13 @@ impl ReplayInput {
             bail!("macOS 主线程输入会话已失效");
         }
         let timeout = MAIN_QUEUE_TIMEOUT.min(self.remaining_budget()?);
-        let timeout =
-            DispatchTime::try_from(timeout).map_err(|_| anyhow!("macOS 主线程输入等待时间溢出"))?;
+        let deadline = Instant::now() + timeout;
         inner.requests.push_back(request);
         drop(inner);
         let state = Arc::clone(&self.state);
         DispatchQueue::main().exec_async(move || drain_requests(&state));
 
-        let result = wait_for_completion(&completion, receiver, &status, timeout, &self.stop);
+        let result = wait_for_completion(&completion, receiver, &status, deadline, &self.stop);
         if result.is_err() {
             self.state.failed.store(true, Ordering::Release);
             // 超时意味着主队列可能已停摆，把清理再投回主队列只会继续滞留。
@@ -243,11 +242,35 @@ fn wait_for_completion(
     completion: &DispatchSemaphore,
     receiver: mpsc::Receiver<Result<()>>,
     status: &AtomicU8,
-    timeout: DispatchTime,
+    deadline: Instant,
     stop: &AtomicBool,
 ) -> Result<()> {
-    if completion.try_acquire(timeout).is_ok() {
-        return receiver.recv().context("macOS 主线程输入结果丢失")?;
+    // 分片等待：try_acquire 无法被外部打断，整段 5s 阻塞期间收不到停止信号会
+    // 让停止请求在窗口内失效；按 100ms 切片并逐片检查 stop / interrupted。
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(Duration::from_millis(100));
+        let slice_time = DispatchTime::try_from(slice)
+            .map_err(|_| anyhow!("macOS 主线程输入等待时间溢出"))?;
+        if completion.try_acquire(slice_time).is_ok() {
+            return receiver.recv().context("macOS 主线程输入结果丢失")?;
+        }
+        if stop.load(Ordering::Acquire) || crate::util::interrupted() {
+            if status
+                .compare_exchange(
+                    REQUEST_PENDING,
+                    REQUEST_EXPIRED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Err(anyhow!("已请求停止输入"));
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
     }
     // 排队等待期间收到停止请求：请求作废，worker 立即返回，不再等主线程。
     if stop.load(Ordering::Acquire)
@@ -327,7 +350,12 @@ fn drain_requests(state: &Arc<MainInputState>) {
             {
                 return Ok(());
             }
-            (request.operation)(&mut inner)
+            // 闭包 panic 若逃出主队列回调会让 worker 永远等不到信号量；
+            // 就地捕获转为 Err，由下方失败路径置 failed 并通知等待方。
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (request.operation)(&mut inner)
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("macOS 主线程输入闭包 panic")))
         });
         if result.is_err() {
             state.failed.store(true, Ordering::Release);
@@ -436,7 +464,8 @@ mod tests {
                 &worker_completion,
                 receiver,
                 &worker_status,
-                DispatchTime::NOW,
+                Instant::now(),
+                &AtomicBool::new(false),
             )
         });
         sender.send(Ok(())).unwrap();
@@ -451,7 +480,14 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let status = AtomicU8::new(REQUEST_PENDING);
         let error =
-            wait_for_completion(&completion, receiver, &status, DispatchTime::NOW).unwrap_err();
+            wait_for_completion(
+                &completion,
+                receiver,
+                &status,
+                Instant::now(),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("超时"));
         assert_eq!(status.load(Ordering::Acquire), REQUEST_EXPIRED);
         assert!(matches!(
@@ -538,7 +574,13 @@ mod tests {
         let completion = DispatchSemaphore::new(0);
         let (sender, receiver) = mpsc::sync_channel(1);
         let status = AtomicU8::new(REQUEST_PENDING);
-        let error = wait_for_completion(&completion, receiver, &status, DispatchTime::NOW, &stop)
+        let error = wait_for_completion(
+            &completion,
+            receiver,
+            &status,
+            Instant::now(),
+            &stop,
+        )
             .unwrap_err();
         assert!(error.to_string().contains("停止"));
         assert_eq!(status.load(Ordering::Acquire), REQUEST_EXPIRED);

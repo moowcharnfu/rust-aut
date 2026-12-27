@@ -160,12 +160,28 @@ fn record_events(
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
             let mut state = [0_u8; 256];
-            let _ = unsafe { GetKeyboardState(&mut state) };
+            // 低级键盘钩子回调运行在安装钩子的线程上，此时该线程不泵消息，
+            // GetKeyboardState 拿到的键盘状态可能滞后；改用 GetAsyncKeyState
+            // 读取当前物理按键的切换位，保证 Shift/CapsLock/死键状态准确。
+            for (index, slot) in state.iter_mut().enumerate() {
+                *slot = if unsafe { GetAsyncKeyState(index as u32) } & 1 != 0 {
+                    1
+                } else {
+                    0
+                };
+            }
             let mut buffer = [0_u16; 8];
             let length =
                 unsafe { ToUnicode(event.vkCode, event.scanCode, Some(&state), &mut buffer, 0) };
+            // 过滤控制字符：快捷键（Ctrl+C 等）产生的控制码（如 0x03）不应被
+            // 当成文本聚合，否则回放会输入不可打印字符且丢失修饰键语义。
             let chars = if length > 0 {
-                Zeroizing::new(String::from_utf16_lossy(&buffer[..length as usize]))
+                Zeroizing::new(
+                    String::from_utf16_lossy(&buffer[..length as usize])
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .collect::<String>(),
+                )
             } else {
                 Zeroizing::new(String::new())
             };
@@ -307,6 +323,12 @@ fn record_events(
             0x11 => 59,
             0x12 => 58,
             0x5B | 0x5C => 55,
+            // 左右修饰键（VK_LSHIFT..=VK_RMENU）复用与通用虚拟键相同的合成键码：
+            // 二者由 is_modifier(54..=63) 统一识别为修饰键，避免单按左右
+            // Ctrl/Shift/Alt 落成 RawKey 扫描码（其修饰状态仍由 modifier_flags 提供）。
+            0xA0 | 0xA1 => 56,
+            0xA2 | 0xA3 => 59,
+            0xA4 | 0xA5 => 58,
             0x08 => 51,
             0x09 => 48,
             0x0D => 36,
