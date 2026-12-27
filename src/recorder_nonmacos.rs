@@ -106,7 +106,7 @@ fn record_events(
     use std::cell::RefCell;
     use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyboardState, ToUnicode,
+        GetAsyncKeyState, ToUnicode,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
@@ -162,9 +162,16 @@ fn record_events(
             let mut state = [0_u8; 256];
             // 低级键盘钩子回调运行在安装钩子的线程上，此时该线程不泵消息，
             // GetKeyboardState 拿到的键盘状态可能滞后；改用 GetAsyncKeyState
-            // 读取当前物理按键的切换位，保证 Shift/CapsLock/死键状态准确。
-            for (index, slot) in state.iter_mut().enumerate() {
-                *slot = if unsafe { GetAsyncKeyState(index as u32) } & 1 != 0 {
+            // 读取当前物理按键的切换位。只填充 ToUnicode 实际会读取的字节
+            // （目标键 + 修饰键 + CapsLock），其余保持 0（等价"未按下"），
+            // 避免每个按键都遍历 256 个 VK 的热路径开销。
+            let vk = event.vkCode;
+            let relevant = [
+                vk, 0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+            ];
+            for index in relevant {
+                let index = index as i32 & 0xff;
+                state[index as usize] = if unsafe { GetAsyncKeyState(index) } & 1 != 0 {
                     1
                 } else {
                     0
