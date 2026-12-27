@@ -50,6 +50,14 @@ pub fn sanitize_browser_command(command: &mut Command) {
     sanitize_secret_command(command);
 }
 
+/// 与 `sanitize_browser_command` 同口径剥离 `RUST_IE_*`，但保留
+/// `RUST_AUT_SECRET_*`：用于 `session run` 显式 `--allow-secrets` 时，
+/// 子命令（如 `rust-aut-cli replay`）需要运行时密码的场景。这是安全默认
+/// 之外的显式通道，仅在用户主动要求时才透传密钥环境变量。
+pub fn sanitize_browser_command_preserving_secrets(command: &mut Command) {
+    sanitize_command(command);
+}
+
 impl BrowserSession {
     pub fn new(
         engine: SessionEngine,

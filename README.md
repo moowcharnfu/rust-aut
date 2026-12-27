@@ -141,6 +141,18 @@ export RUST_IE_LOCAL_STORAGE_JSON='{"theme":"dark"}'
 
 默认创建临时浏览器配置目录，命令结束后终止整个浏览器进程组并删除目录。CDP 使用端口 0，并从私有 Profile 的 `DevToolsActivePort` 发现端点；也可通过 `RUST_IE_CDP_ENDPOINT` 连接已有本机 CDP 端点，但只允许回环地址。运行时会话逐项写入并登记，拒绝覆盖已有 Cookie/存储键，只清理实际写入项；存储写入前严格校验页面 origin。临时 Profile 下可提供较强隔离；连接已有 CDP 时检查与写入并非原子，清理失败会保留连接与已应用状态重试。环境变量是运行时配置，不是强保密边界。
 
+`session run` 默认剥离子命令环境里的 `RUST_IE_*` 与 `RUST_AUT_SECRET_*`，防止 shell 导出的密钥与浏览器会话配置泄漏到非受控子进程。若子命令需要 `typeSecret` 运行时密码，显式加 `--allow-secrets` 可保留 `RUST_AUT_SECRET_*`（`RUST_IE_*` 始终剥离）：
+
+```bash
+export RUST_AUT_SECRET_LOGINNEW_PASSWORD='...'
+./target/release/rust-aut-cli session run \
+  --engine chromium \
+  --app "Google Chrome" \
+  --url "https://example.com" \
+  --allow-secrets \
+  -- ./target/release/rust-aut-cli replay examples/my-flow.json
+```
+
 ### Safari / Chrome（JXA）
 
 ```bash

@@ -69,6 +69,10 @@ enum SessionCommand {
         app: Option<String>,
         #[arg(long)]
         url: Option<String>,
+        /// 保留 RUST_AUT_SECRET_* 环境变量传给子命令（如回放含 typeSecret
+        /// 的脚本时需要运行时密码）。默认剥离以防密钥泄漏到非受控子进程。
+        #[arg(long)]
+        allow_secrets: bool,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -293,6 +297,7 @@ fn session_command(command: SessionCommand) -> Result<()> {
         engine,
         app,
         url,
+        allow_secrets,
         command,
     } = command;
     if command.is_empty() {
@@ -307,10 +312,15 @@ fn session_command(command: SessionCommand) -> Result<()> {
     child.args(&command[1..]);
     #[cfg(unix)]
     child.process_group(0);
-    // 子命令必须与浏览器启动/taskkill 路径同口径，同时剥离 RUST_IE_* 与
-    // RUST_AUT_SECRET_*：否则用户在 shell 中导出的 typeSecret 运行时密码会
-    // 明文泄漏到非受控子进程及其后代。
-    session::sanitize_browser_command(&mut child);
+    // 默认剥离 RUST_IE_* 与 RUST_AUT_SECRET_*：否则用户在 shell 中导出的
+    // typeSecret 运行时密码与浏览器会话配置会明文泄漏到非受控子进程及其后代。
+    // 用户显式 --allow-secrets 时保留 RUST_AUT_SECRET_*（子命令需要运行时
+    // 密码），但 RUST_IE_* 始终剥离，避免浏览器会话配置泄漏到任意子命令。
+    if allow_secrets {
+        session::sanitize_browser_command_preserving_secrets(&mut child);
+    } else {
+        session::sanitize_browser_command(&mut child);
+    }
     let result = (|| -> Result<std::process::ExitStatus> {
         let mut child = child.spawn().context("启动子命令失败")?;
         loop {
