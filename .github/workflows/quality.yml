@@ -59,7 +59,18 @@ jobs:
 
       - name: Check formatting
         shell: bash
-        run: cargo fmt --all -- --check
+        run: |
+          set -euo pipefail
+          # 先原位格式化再比对 git diff：失败时把漂移文件名写进 annotation
+          # （匿名 API 只能读 annotations，拿不到完整日志），便于定位环境差异。
+          cargo fmt --all
+          if ! git diff --quiet -- '*.rs'; then
+            git diff --stat -- '*.rs' | while IFS= read -r line; do
+              echo "::warning title=fmt-drift::$line"
+            done
+            git diff -- '*.rs' | head -200
+            exit 1
+          fi
 
       - name: Clippy (deny warnings)
         shell: bash
