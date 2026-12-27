@@ -60,13 +60,16 @@ jobs:
       - name: Check formatting
         shell: bash
         run: |
-          set -uo pipefail
+          # GitHub Actions 默认 bash 带 -e（errexit），失败的赋值会让脚本立即
+          # 终止、后续诊断不执行；这里显式 set +e 捕获退出码与输出。
+          set +e
           out=$(cargo fmt --all -- --check 2>&1)
           code=$?
+          set -e
+          echo "::warning title=fmt-status::cargo fmt exit code = $code"
           if [ $code -ne 0 ]; then
-            echo "::warning title=fmt-exit-code::cargo fmt exited with $code"
-            printf '%s\n' "$out" | head -20 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::warning title=fmt-out::$(printf '%s' "$line" | cut -c1-250)"
+            printf '%s\n' "$out" | head -30 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::warning title=fmt-out::$(printf '%s' "$line" | cut -c1-200)"
             done
             exit $code
           fi
