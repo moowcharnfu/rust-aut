@@ -727,7 +727,10 @@ fn check_ax_progress(deadline: Option<Instant>) -> Result<()> {
         bail!("用户中断");
     }
     if deadline.is_some_and(|value| Instant::now() >= value) {
-        bail!("AX 查询超过时间预算");
+        // 用 SearchBudgetError 类型而非普通 bail：调用方 is_search_budget_error
+        // 依赖类型 downcast 判断，退避重试（locate_for_click）据此识别可自愈的
+        // 搜索预算耗尽，而不是当作不可重试错误直接上抛。
+        return Err(budget_bail("AX 查询超过时间预算".to_string()));
     }
     Ok(())
 }
@@ -1050,6 +1053,38 @@ pub fn geo_reference(
     }
 }
 
+/// 目标的非路径硬过滤属性（identifier/title/subrole/description/placeholder/
+/// dom_identifier/help/window_title）是否全部匹配。仅在评估路径截断威胁时调用：
+/// 只有硬过滤属性全匹配的节点，其截断路径才可能是目标，需保守置 inconclusive；
+/// 无关同角色节点的路径截断不置位，避免一票否决整次定位。
+fn path_attributes_match(target: &Target, info: &ElementInfo) -> bool {
+    let same = |expected: &str, actual: &Option<String>| {
+        actual.as_ref().is_none_or(|value| value == expected)
+    };
+    same(
+        target.identifier.as_deref().unwrap_or_default(),
+        &info.identifier,
+    ) && same(target.title.as_deref().unwrap_or_default(), &info.title)
+        && same(target.subrole.as_deref().unwrap_or_default(), &info.subrole)
+        && same(
+            target.description.as_deref().unwrap_or_default(),
+            &info.description,
+        )
+        && same(
+            target.placeholder.as_deref().unwrap_or_default(),
+            &info.placeholder,
+        )
+        && same(
+            target.dom_identifier.as_deref().unwrap_or_default(),
+            &info.dom_identifier,
+        )
+        && same(target.help.as_deref().unwrap_or_default(), &info.help)
+        && same(
+            target.window_title.as_deref().unwrap_or_default(),
+            &info.window_title,
+        )
+}
+
 fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     if info.path_truncated {
         return f64::NEG_INFINITY;
@@ -1258,61 +1293,79 @@ fn find_best_with_policy(
         }
         visited += 1;
 
-        let role = match read_string_attr(&element, ROLE) {
-            AttrRead::Value(role) => role.unwrap_or_else(|| "AXUnknown".to_owned()),
+        // role 读不到（Unreadable/失效节点）不应剪掉整棵子树：目标可能位于
+        // 子节点，仅跳过本节点匹配、保留子树探索，避免瞬时属性故障放大成
+        // 整场定位失败。角色读不到时标记 unreadable/stale，子节点照常入队。
+        let readable_role = match read_string_attr(&element, ROLE) {
+            AttrRead::Value(role) => Some(role.unwrap_or_else(|| "AXUnknown".to_owned())),
             AttrRead::Unreadable => {
                 unreadable_nodes = true;
-                continue;
+                None
             }
             AttrRead::Fatal(AXError::InvalidUIElement) => {
                 stale_nodes = true;
-                continue;
+                None
             }
             AttrRead::Fatal(error) => {
                 return Err(error).with_context(|| format!("读取 AX 属性 {ROLE} 失败"));
             }
         };
-        if skip_ax_subtree(&role) {
-            if reject_pruned && target.path.is_empty() {
-                inconclusive = true;
+        if let Some(role) = &readable_role {
+            if skip_ax_subtree(role) {
+                if reject_pruned && target.path.is_empty() {
+                    inconclusive = true;
+                }
+                continue;
             }
-            continue;
         }
         let mut candidate = None;
-        if target.role == "AXUnknown" || target.role == role {
-            let info = match element_info_for_target(&element, Some(deadline), target, stop) {
-                Ok(info) => info,
-                Err(error) if stale_error(&error) => {
-                    stale_nodes = true;
-                    continue;
+        if let Some(role) = &readable_role {
+            if target.role == "AXUnknown" || target.role == *role {
+                let info = match element_info_for_target(&element, Some(deadline), target, stop) {
+                    Ok(info) => info,
+                    Err(error) if stale_error(&error) => {
+                        stale_nodes = true;
+                        continue;
+                    }
+                    Err(error) if unreadable_error(&error) => {
+                        unreadable_nodes = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                // 只有该节点通过了目标的非路径硬过滤（identifier/title 等
+                // 已匹配）时，截断路径才意味着"可能是目标但无法确认"，置
+                // inconclusive 让整次搜索保守失败。无关同角色节点路径截断
+                // 不置位，避免一票否决整次定位。
+                if info.path_truncated && path_attributes_match(target, &info) {
+                    inconclusive = true;
                 }
-                Err(error) if unreadable_error(&error) => {
-                    unreadable_nodes = true;
-                    continue;
+                let candidate_score = score(target, &info, &geo);
+                if candidate_score >= 1.0 {
+                    let center = info
+                        .point
+                        .zip(info.size)
+                        .and_then(|([x, y], [width, height])| {
+                            if width > 0.0 && height > 0.0 {
+                                Some([x + width / 2.0, y + height / 2.0])
+                            } else {
+                                None
+                            }
+                        });
+                    candidate = Some((candidate_score, center));
                 }
-                Err(error) => return Err(error),
-            };
-            if info.path_truncated {
-                inconclusive = true;
-            }
-            let candidate_score = score(target, &info, &geo);
-            if candidate_score >= 1.0 {
-                let center = info
-                    .point
-                    .zip(info.size)
-                    .and_then(|([x, y], [width, height])| {
-                        if width > 0.0 && height > 0.0 {
-                            Some([x + width / 2.0, y + height / 2.0])
-                        } else {
-                            None
-                        }
-                    });
-                candidate = Some((candidate_score, center));
             }
         }
 
+        // 角色读不到时仍探索子树：子节点可能才是目标，避免瞬时属性故障
+        // 放大为整棵子树丢失。角色不可用时以 AXUnknown 传给 child_elements
+        // （非菜单/状态栏，不触发 skip_ax_subtree 剪枝）。
         let children = if depth < MAX_DEPTH {
-            match child_elements(&element, &role, Some(deadline)) {
+            match child_elements(
+                &element,
+                readable_role.as_deref().unwrap_or("AXUnknown"),
+                Some(deadline),
+            ) {
                 Ok(children) => children,
                 Err(error) if stale_error(&error) => {
                     stale_nodes = true;
