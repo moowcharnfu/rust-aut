@@ -220,6 +220,13 @@ function describeStep(action) {
       return ((action.modifiers || []).join("+") + " " + action.key).trim();
     case "rawKey":
       return ("keycode=" + action.keyCode + " " + (action.modifiers || []).join("+")).trim();
+    case "scroll":
+      var scrollDir = action.direction === "up" || action.direction === "down"
+        ? "上下" : "左右";
+      return "滚动 " + scrollDir + " " + action.amount + " 格";
+    case "drag":
+      return "拖拽 (" + action.from[0].toFixed(1) + ", " + action.from[1].toFixed(1) + ") → (" +
+        action.to[0].toFixed(1) + ", " + action.to[1].toFixed(1) + ")";
     case "wait":
       return action.ms + " ms";
     case "assert":

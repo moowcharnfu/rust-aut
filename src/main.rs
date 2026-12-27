@@ -9,7 +9,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "rust-aut", version, about = "跨平台 UI 自动化录制与回放工具")]
+#[command(
+    name = "rust-aut-cli",
+    version,
+    about = "跨平台 UI 自动化录制与回放工具"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
