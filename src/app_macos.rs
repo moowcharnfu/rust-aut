@@ -187,7 +187,10 @@ fn activate_with_timeout(
             return Ok(());
         }
         if !fallback_attempted {
-            let failed_fast = activated.as_ref().map(|(_, value)| !*value).unwrap_or(false);
+            let failed_fast = activated
+                .as_ref()
+                .map(|(_, value)| !*value)
+                .unwrap_or(false);
             if failed_fast || started.elapsed() >= Duration::from_millis(300) {
                 if let Err(error) = activate_with_applescript(pid, &stop, replay_deadline) {
                     log::warn!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");

@@ -127,7 +127,7 @@ jobs:
           code=$?
           set -e
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | rg '^(error|warning)|^\s*-->' | head -n 80 | while IFS= read -r line; do
+            printf '%s\n' "$out" | grep -E '^(error|warning)|-->' | head -n 80 | while IFS= read -r line; do
               echo "::warning title=check-out::$(printf '%s' "$line" | cut -c1-230)"
             done
             printf '%s\n' "$out" | tail -n 40
@@ -144,7 +144,7 @@ jobs:
           set -e
           printf '%s\n' "$out" | tail -n 60
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | rg '^(error|failures:|test .* FAILED)|panicked|assertion' | head -n 80 | while IFS= read -r line; do
+            printf '%s\n' "$out" | grep -E '^(error|failures:|test .* FAILED)|panicked|assertion' | head -n 80 | while IFS= read -r line; do
               echo "::warning title=test-out::$(printf '%s' "$line" | cut -c1-230)"
             done
             exit $code
