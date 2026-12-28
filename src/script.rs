@@ -1262,7 +1262,8 @@ mod tests {
 
     #[test]
     fn raw_key_keycode_domain_and_altgr_modifier_are_validated() {
-        for (platform, valid_code, invalid_code) in [("macos", 53, 128), ("windows", 46, 0), ("linux", 24, 7)] {
+        let cases = [("macos", 53, 128), ("windows", 46, 0), ("linux", 24, 7)];
+        for (platform, valid_code, invalid_code) in cases {
             let make = |key_code| Script {
                 version: SCRIPT_VERSION,
                 name: None,
