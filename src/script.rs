@@ -1301,8 +1301,14 @@ mod tests {
                     },
                 ],
             };
-            assert!(make(valid_code).validate().is_ok(), "{platform} 合法键码被拒绝");
-            assert!(make(invalid_code).validate().is_err(), "{platform} 越界键码未拒绝");
+            assert!(
+                make(valid_code).validate().is_ok(),
+                "{platform} 合法键码被拒绝"
+            );
+            assert!(
+                make(invalid_code).validate().is_err(),
+                "{platform} 越界键码未拒绝"
+            );
         }
         let anchored_linux_with = |platform: &str, modifiers: Vec<Modifier>| Script {
             version: SCRIPT_VERSION,

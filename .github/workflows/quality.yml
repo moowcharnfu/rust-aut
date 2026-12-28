@@ -67,9 +67,8 @@ jobs:
           code=$?
           set -e
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | head -n 160 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::warning title=fmt-out::$(printf '%s' "$line" | cut -c1-230)"
-            done
+            msg=$(printf '%s\n' "$out" | head -n 120 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error title=fmt-out::$msg"
             exit $code
           fi
 
@@ -81,9 +80,8 @@ jobs:
           code=$?
           set -e
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error|warning:|-->' | head -n 100 | while IFS= read -r line; do
-              echo "::warning title=clippy-out::$(printf '%s' "$line" | cut -c1-230)"
-            done
+            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 6 'error(\[|:)|warning:' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error title=clippy-out::$msg"
             printf '%s\n' "$out" | tail -n 30
             exit $code
           fi
@@ -139,9 +137,8 @@ jobs:
           code=$?
           set -e
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error(\[E[0-9]+\])?:|warning:|-->' | head -n 80 | while IFS= read -r line; do
-              echo "::warning title=check-out::$(printf '%s' "$line" | cut -c1-230)"
-            done
+            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 8 'error(\[|:)|warning:' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error title=check-out::$msg"
             printf '%s\n' "$out" | tail -n 40
             exit $code
           fi
@@ -156,8 +153,7 @@ jobs:
           set -e
           printf '%s\n' "$out" | tail -n 60
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error(\[E[0-9]+\])?:|failures:|FAILED|panicked|assertion' | head -n 80 | while IFS= read -r line; do
-              echo "::warning title=test-out::$(printf '%s' "$line" | cut -c1-230)"
-            done
+            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 8 'error(\[|:)|failures:|FAILED|panicked|assertion' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error title=test-out::$msg"
             exit $code
           fi
