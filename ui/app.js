@@ -322,9 +322,11 @@ async function saveScript() {
   try {
     if (!path) path = await invoke("pick_save_path", {});
     if (!path) return;
-    invoke("set_saving", { saving: true }).catch(function (error) {
-      console.warn("设置保存状态失败:", error);
-    });
+    try {
+      await invoke("set_saving", { saving: true });
+    } catch (error) {
+      log("设置保存状态失败: " + error, "error");
+    }
     const script = Object.assign({}, state.current);
     delete script.path;
     await invoke("save_script", { path: path, script: script });
@@ -336,9 +338,11 @@ async function saveScript() {
   } catch (error) {
     log("保存失败：" + error, "error");
   } finally {
-    invoke("set_saving", { saving: false }).catch(function (error) {
-      console.warn("清除保存状态失败:", error);
-    });
+    try {
+      await invoke("set_saving", { saving: false });
+    } catch (error) {
+      log("清除保存状态失败: " + error, "error");
+    }
     setBusy(false);
   }
 }

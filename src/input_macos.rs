@@ -35,6 +35,14 @@ struct MainInputInner {
     requests: VecDeque<InputRequest>,
 }
 
+impl MainInputInner {
+    fn input_mut(&mut self) -> Result<&mut Enigo> {
+        self.input
+            .as_mut()
+            .context("macOS 输入会话未初始化或已关闭")
+    }
+}
+
 pub struct ReplayInput {
     state: Arc<MainInputState>,
     stop: Arc<AtomicBool>,
@@ -69,9 +77,7 @@ impl ReplayInput {
     pub fn key(&self, key: Key, direction: Direction) -> Result<()> {
         self.execute(Box::new(move |input| {
             input
-                .input
-                .as_mut()
-                .expect("input session is initialized")
+                .input_mut()?
                 .key(key, direction)
                 .map_err(|error| anyhow!("按键模拟失败: {error}"))
         }))
@@ -80,9 +86,7 @@ impl ReplayInput {
     pub fn raw(&self, key_code: u16, direction: Direction) -> Result<()> {
         self.execute(Box::new(move |input| {
             input
-                .input
-                .as_mut()
-                .expect("input session is initialized")
+                .input_mut()?
                 .raw(key_code, direction)
                 .map_err(|error| anyhow!("原始按键模拟失败: {error}"))
         }))
@@ -92,9 +96,7 @@ impl ReplayInput {
         let text = text.to_owned();
         self.execute(Box::new(move |input| {
             input
-                .input
-                .as_mut()
-                .expect("input session is initialized")
+                .input_mut()?
                 .text(&text)
                 .map_err(|error| anyhow!("文本模拟失败: {error}"))
         }))
@@ -103,9 +105,7 @@ impl ReplayInput {
     pub fn button(&self, button: Button, direction: Direction) -> Result<()> {
         self.execute(Box::new(move |input| {
             input
-                .input
-                .as_mut()
-                .expect("input session is initialized")
+                .input_mut()?
                 .button(button, direction)
                 .map_err(|error| anyhow!("鼠标按钮模拟失败: {error}"))
         }))
@@ -114,9 +114,7 @@ impl ReplayInput {
     pub fn scroll(&self, amount: i32, axis: Axis) -> Result<()> {
         self.execute(Box::new(move |input| {
             input
-                .input
-                .as_mut()
-                .expect("input session is initialized")
+                .input_mut()?
                 .scroll(amount, axis)
                 .map_err(|error| anyhow!("滚动模拟失败: {error}"))
         }))
@@ -167,9 +165,8 @@ impl ReplayInput {
         if result.is_err() {
             self.state.failed.store(true, Ordering::Release);
             // 超时意味着主队列可能已停摆，把清理再投回主队列只会继续滞留。
-            // 直接在当前线程释放请求闭包与 Enigo：requests 只由
-            // execute（持锁入队）与 drain/close（主队列）访问，
-            // failed 置位后主队列不会再执行它们，这里接管所有权是安全的。
+            // 直接在当前线程释放请求闭包与 Enigo：drain_requests 检查 failed
+            // 并在持锁 CAS 后复检 failed，不会再执行残留请求。
             if let Ok(mut inner) = self.state.inner.lock() {
                 inner.requests.clear();
                 inner.input = None;
@@ -319,6 +316,10 @@ fn drain_requests(state: &Arc<MainInputState>) {
             close_state(state);
             return;
         }
+        if state.failed.load(Ordering::Acquire) {
+            close_state(state);
+            return;
+        }
         let request = match state.inner.lock() {
             Ok(mut inner) => inner.requests.pop_front(),
             Err(_) => {
@@ -350,6 +351,11 @@ fn drain_requests(state: &Arc<MainInputState>) {
             {
                 return Ok(());
             }
+            // CAS 成功后 worker 仍可能并发超时置 failed 并释放 inner.input，
+            // 持锁复检 failed，保证绝不在 input=None 或已失效会话上执行输入。
+            if state.failed.load(Ordering::Acquire) {
+                return Err(anyhow!("macOS 主线程输入会话已失效"));
+            }
             // 闭包 panic 若逃出主队列回调会让 worker 永远等不到信号量；
             // 就地捕获转为 Err，由下方失败路径置 failed 并通知等待方。
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -359,6 +365,9 @@ fn drain_requests(state: &Arc<MainInputState>) {
         });
         if result.is_err() {
             state.failed.store(true, Ordering::Release);
+            if let Ok(mut inner) = state.inner.lock() {
+                inner.input = None;
+            }
         }
         let _ = request.result.send(result);
         request.completion.signal();
@@ -520,8 +529,27 @@ mod tests {
         let error = session
             .submit_for_test(Box::new(|_| panic!("stopped request must not execute")))
             .unwrap_err();
-        assert!(error.to_string().contains("用户中断"));
+        assert!(error.to_string().contains("停止"));
         assert!(session.state.inner.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn failed_session_skips_already_queued_requests() {
+        let state = test_state();
+        let (request, receiver) = test_request(Box::new(|_| panic!("failed state must skip")));
+        state.inner.lock().unwrap().requests.push_back(request);
+        state.failed.store(true, Ordering::Release);
+        drain_requests(&state);
+        assert!(receiver.try_recv().is_err());
+        assert!(state.inner.lock().unwrap().requests.is_empty());
+        assert!(state.inner.lock().unwrap().input.is_none());
+    }
+
+    #[test]
+    fn closed_input_returns_error_instead_of_panicking() {
+        let state = test_state();
+        let mut inner = state.inner.lock().unwrap();
+        assert!(inner.input_mut().is_err());
     }
 
     #[test]

@@ -182,24 +182,7 @@ fn record_events(
                 });
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
-            let mut state = [0_u8; 256];
-            // 低级键盘钩子回调运行在安装钩子的线程上，此时该线程不泵消息，
-            // GetKeyboardState 拿到的键盘状态可能滞后；改用 GetAsyncKeyState
-            // 读取当前物理按键的切换位。只填充 ToUnicode 实际会读取的字节
-            // （目标键 + 修饰键 + CapsLock），其余保持 0（等价"未按下"），
-            // 避免每个按键都遍历 256 个 VK 的热路径开销。
-            let vk = event.vkCode;
-            let relevant = [
-                vk, 0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
-            ];
-            for index in relevant {
-                let index = index as i32 & 0xff;
-                state[index as usize] = if unsafe { GetAsyncKeyState(index) } & 1 != 0 {
-                    1
-                } else {
-                    0
-                };
-            }
+            let state = to_unicode_key_state(event.vkCode);
             let mut buffer = [0_u16; 8];
             let length =
                 unsafe { ToUnicode(event.vkCode, event.scanCode, Some(&state), &mut buffer, 0) };
@@ -244,35 +227,35 @@ fn record_events(
     unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let message = wparam.0 as u32;
-            // wparam 高 16 位是有符号滚动量（i16），必须先按 i16 解读再扩展到 i32，
-            // 否则负值（向下/向左）会被当成很大的正数，方向反转且格数被钳到 100。
-            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
-            let wheel = match message {
-                WM_MOUSEWHEEL => Some(wheel_from_delta(delta, false)),
-                WM_MOUSEHWHEEL => Some(wheel_from_delta(delta, true)),
-                _ => None,
-            };
-            if let Some(wheel) = wheel {
-                let raw = RawEvent {
-                    at: Instant::now(),
-                    kind: RawKind::Scroll {
-                        direction: wheel.0,
-                        amount: wheel.1,
-                    },
-                };
-                SENDER.with(|slot| {
-                    if let Some(sender) = slot.borrow().as_ref() {
-                        DROPPED.with(|dropped| {
-                            if let Some(dropped) = dropped.borrow().as_ref() {
-                                STOP.with(|stop| {
-                                    if let Some(stop) = stop.borrow().as_ref() {
-                                        send_event(sender, dropped, stop, raw);
-                                    }
-                                });
-                            }
-                        });
-                    }
-                });
+            // WH_MOUSE_LL 的 wparam 仅为消息 ID（高 16 位恒为 0），滚动增量在
+            // MSLLHOOKSTRUCT.mouseData 高 16 位，需按有符号 i16 解读。
+            if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                let horizontal = message == WM_MOUSEHWHEEL;
+                let event = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let delta = i32::from((event.mouseData >> 16) as u16 as i16);
+                if delta != 0 {
+                    let wheel = wheel_from_delta(delta, horizontal);
+                    let raw = RawEvent {
+                        at: Instant::now(),
+                        kind: RawKind::Scroll {
+                            direction: wheel.0,
+                            amount: wheel.1,
+                        },
+                    };
+                    SENDER.with(|slot| {
+                        if let Some(sender) = slot.borrow().as_ref() {
+                            DROPPED.with(|dropped| {
+                                if let Some(dropped) = dropped.borrow().as_ref() {
+                                    STOP.with(|stop| {
+                                        if let Some(stop) = stop.borrow().as_ref() {
+                                            send_event(sender, dropped, stop, raw);
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
             let button = match message {
@@ -311,6 +294,30 @@ fn record_events(
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    fn to_unicode_key_state(current_vk: u32) -> [u8; 256] {
+        let mut state = [0_u8; 256];
+        // Windows lpKeyState 约定：高位置 0x80 表示按下，低位 0x01 仅为切换态
+        // （CapsLock/NumLock/ScrollLock）。GetAsyncKeyState 返回值 i16 的负数位
+        // （0x8000）才是当前物理按住状态，低位 1 只是自上次查询后的边沿位。
+        let pressed = [0x10_u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+        for vk in pressed {
+            if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+                state[vk as usize] = 0x80;
+            }
+        }
+        for toggle in [0x14_u32, 0x90, 0x91] {
+            if unsafe { GetAsyncKeyState(toggle as i32) } & 1 != 0 {
+                state[toggle as usize] |= 0x01;
+            }
+        }
+        // 当前按下的目标键本身置 0x80；若它恰为切换键再保留 0x01 切换位。
+        if current_vk < 256 {
+            let toggle_bit = state[current_vk as usize] & 0x01;
+            state[current_vk as usize] = toggle_bit | 0x80;
+        }
+        state
+    }
+
     fn modifier_flags() -> u64 {
         let mut flags = 0;
         unsafe {
@@ -330,7 +337,7 @@ fn record_events(
         flags
     }
 
-    /// Windows 滚轮 delta（wparam 高 16 位有符号值）归一化为 (方向, 格数)，每格 120。
+    /// Windows 滚轮 delta（MSLLHOOKSTRUCT.mouseData 高 16 位有符号值）归一化为 (方向, 格数)，每格 120。
     /// WM_MOUSEWHEEL 正值 = 滚轮远离用户 = 向上；WM_MOUSEHWHEEL 正值 = 向右。
     fn wheel_from_delta(delta: i32, horizontal: bool) -> (&'static str, u32) {
         let amount = ((delta.abs() / 120).max(1) as u32).clamp(1, 100);
@@ -614,14 +621,14 @@ fn linux_modifier_flags(state: x11rb::protocol::xproto::KeyButMask) -> u64 {
     if state.contains(x11rb::protocol::xproto::KeyButMask::CONTROL) {
         flags |= CONTROL;
     }
-    // MOD1（Alt）与 MOD5（ISO_Level3_Shift，即 AltGr）同映射到 OPTION 位：
-    // AltGr 布局下 AltGr 与 Alt 语义不同，但两者都需在回放时成对按下。
-    // 若两者同时按住（Alt+AltGr），OPTION 位只置一次，回放以一次 Alt 近似——
-    // 此类组合罕见，影响面可接受。
-    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD1)
-        || state.contains(x11rb::protocol::xproto::KeyButMask::MOD5)
-    {
+    // MOD1（Alt）映射 OPTION 位，MOD5（ISO_Level3_Shift，即 AltGr）独立映射 ALTGR 位：
+    // AltGr 回放必须按下 X11 Right Alt（keycode 108，MOD5）而非普通 Alt_L（MOD1），
+    // 否则非美式布局的第三层字符（如德文 @、波兰文 ą）会退化成普通字母。
+    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD1) {
         flags |= OPTION;
+    }
+    if state.contains(x11rb::protocol::xproto::KeyButMask::MOD5) {
+        flags |= ALTGR_FLAG;
     }
     if state.contains(x11rb::protocol::xproto::KeyButMask::MOD4) {
         flags |= COMMAND;
@@ -638,4 +645,26 @@ fn record_events(
     _started: Instant,
 ) -> Result<()> {
     bail!("当前平台不支持全局录制")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use x11rb::protocol::xproto::KeyButMask;
+
+    #[test]
+    fn altgr_modifier_maps_to_dedicated_flag_not_option() {
+        let altgr = linux_modifier_flags(KeyButMask::MOD5);
+        let modifiers = modifiers_from_flags(altgr);
+        assert_eq!(modifiers, vec![Modifier::AltGr]);
+
+        let alt = linux_modifier_flags(KeyButMask::MOD1);
+        assert_eq!(modifiers_from_flags(alt), vec![Modifier::Option]);
+
+        let both = linux_modifier_flags(KeyButMask::MOD1 | KeyButMask::MOD5);
+        assert_eq!(
+            modifiers_from_flags(both),
+            vec![Modifier::Option, Modifier::AltGr]
+        );
+    }
 }

@@ -18,7 +18,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsWindowVisible, GW_OWNER,
 };
 
 thread_local! {
@@ -176,7 +177,21 @@ fn window_for_pid(pid: i32) -> Option<HWND> {
     windows
         .into_iter()
         .filter(|hwnd| pid_for_hwnd(*hwnd) == pid)
-        .min_by_key(|hwnd| if *hwnd == foreground { 0 } else { 1 })
+        .min_by_key(|hwnd| {
+            // 优先级：前台窗口(0) > 有标题且无属主窗口(1) > 其他可见窗口(2)，
+            // 避免把无标题工具窗/IME 候选窗当作主窗口选中。
+            if *hwnd == foreground {
+                0
+            } else {
+                let ownerless = unsafe { GetWindow(*hwnd, GW_OWNER).is_err() };
+                let untitled = unsafe { GetWindowTextLengthW(*hwnd) } == 0;
+                if ownerless && !untitled {
+                    1
+                } else {
+                    2
+                }
+            }
+        })
 }
 
 fn window_title(element: &IUIAutomationElement) -> Option<String> {
@@ -295,7 +310,10 @@ impl AXElement {
         let value = unsafe {
             match name {
                 "AXRole" => Some(role_name(&self.raw)?),
-                "AXRoleDescription" | "AXSubrole" => Some(role_name(&self.raw)?),
+                "AXRoleDescription" => Some(role_name(&self.raw)?),
+                // UIA 无独立 Subrole 概念：不再用 role_name 填充污染 Target.subrole 硬过滤；
+                // 密码框安全语义已由 role_name 的 AXSecureTextField 承载。
+                "AXSubrole" => None,
                 "AXTitle" | "AXName" => Some(self.raw.CurrentName()?.to_string()),
                 "AXIdentifier" => Some(self.raw.CurrentAutomationId()?.to_string()),
                 "AXDescription" | "AXHelp" => {

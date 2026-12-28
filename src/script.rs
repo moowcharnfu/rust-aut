@@ -227,6 +227,7 @@ pub enum Modifier {
     Control,
     Option,
     Command,
+    AltGr,
 }
 
 impl Script {
@@ -340,7 +341,8 @@ impl Script {
                     if !(1..=20).contains(click_count) {
                         bail!("步骤 {number} 的 clickCount 必须在 1 到 20 之间");
                     }
-                    validate_modifiers(modifiers).with_context(|| format!("步骤 {number}"))?;
+                    validate_modifiers(modifiers, self.platform.as_deref())
+                        .with_context(|| format!("步骤 {number}"))?;
                     validate_target(target).with_context(|| format!("步骤 {number}"))?;
                     let press_duration = 50_u64;
                     let interval = 60_u64;
@@ -404,13 +406,27 @@ impl Script {
                     }
                     crate::key::parse_key(key)
                         .with_context(|| format!("步骤 {number} 的按键名无效"))?;
-                    validate_modifiers(modifiers).with_context(|| format!("步骤 {number}"))?;
+                    validate_modifiers(modifiers, self.platform.as_deref())
+                        .with_context(|| format!("步骤 {number}"))?;
                 }
-                Action::RawKey { modifiers, .. } => {
+                Action::RawKey {
+                    key_code,
+                    modifiers,
+                } => {
                     if self.platform.is_none() {
                         bail!("步骤 {number} 的 RawKey 必须提供 platform");
                     }
-                    validate_modifiers(modifiers).with_context(|| format!("步骤 {number}"))?;
+                    let valid = match self.platform.as_deref() {
+                        Some("macos") => *key_code < 128,
+                        Some("windows") => (1..=255).contains(key_code),
+                        Some("linux") => (8..=255).contains(key_code),
+                        _ => false,
+                    };
+                    if !valid {
+                        bail!("步骤 {number} 的 RawKey 键码 {key_code} 超出当前平台合法范围");
+                    }
+                    validate_modifiers(modifiers, self.platform.as_deref())
+                        .with_context(|| format!("步骤 {number}"))?;
                 }
                 Action::Wait { ms } => {
                     if *ms > MAX_DELAY_MS {
@@ -541,9 +557,12 @@ impl Script {
     }
 }
 
-fn validate_modifiers(modifiers: &[Modifier]) -> Result<()> {
-    if modifiers.len() > 4 {
-        bail!("修饰键数量不能超过 4");
+fn validate_modifiers(modifiers: &[Modifier], platform: Option<&str>) -> Result<()> {
+    if modifiers.len() > 5 {
+        bail!("修饰键数量不能超过 5");
+    }
+    if modifiers.contains(&Modifier::AltGr) && platform != Some("linux") {
+        bail!("altGr 修饰键仅支持 platform=linux 的脚本");
     }
     for (index, modifier) in modifiers.iter().enumerate() {
         if modifiers[..index].contains(modifier) {
@@ -1239,6 +1258,97 @@ mod tests {
             }],
         };
         assert!(script.validate().is_err());
+    }
+
+    #[test]
+    fn raw_key_keycode_domain_and_altgr_modifier_are_validated() {
+        for (platform, valid_code, invalid_code) in [
+            ("macos", 53, 128),
+            ("windows", 46, 0),
+            ("linux", 24, 7),
+        ] {
+            let make = |key_code| Script {
+                version: SCRIPT_VERSION,
+                name: None,
+                platform: Some(platform.to_string()),
+                recorded_at: 0,
+                steps: vec![
+                    Step {
+                        action: Action::Click {
+                            target: Target {
+                                app: Some(AppRef {
+                                    name: "app".to_owned().to_string(),
+                                    pid: None,
+                                    process_start: None,
+                                    bundle_id: None,
+                                }),
+                                role: "AXButton".to_owned().to_string(),
+                                ..Target::default()
+                            },
+                            click_count: 1,
+                            button: MouseButton::Left,
+                            modifiers: Vec::new(),
+                        },
+                        delay_ms: 0,
+                    },
+                    Step {
+                        action: Action::RawKey {
+                            key_code,
+                            modifiers: if platform == "linux" {
+                                vec![Modifier::AltGr]
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                        delay_ms: 0,
+                    },
+                ],
+            };
+            assert!(
+                make(valid_code).validate().is_ok(),
+                "{platform} 合法键码被拒绝"
+            );
+            assert!(
+                make(invalid_code).validate().is_err(),
+                "{platform} 越界键码未拒绝"
+            );
+        }
+        let anchored_linux_with = |platform: &str, modifiers: Vec<Modifier>| Script {
+            version: SCRIPT_VERSION,
+            name: None,
+            platform: Some(platform.to_string()),
+            recorded_at: 0,
+            steps: vec![
+                Step {
+                    action: Action::Click {
+                        target: Target {
+                            app: Some(AppRef {
+                                name: "app".to_owned().to_string(),
+                                pid: None,
+                                process_start: None,
+                                bundle_id: None,
+                            }),
+                            role: "AXButton".to_owned().to_string(),
+                            ..Target::default()
+                        },
+                        click_count: 1,
+                        button: MouseButton::Left,
+                        modifiers,
+                    },
+                    delay_ms: 0,
+                },
+            ],
+        };
+        assert!(anchored_linux_with("linux", vec![Modifier::AltGr])
+            .validate()
+            .is_ok());
+        assert!(anchored_linux_with("windows", vec![Modifier::AltGr])
+            .validate()
+            .is_err());
+        assert_eq!(
+            serde_json::to_value(Modifier::AltGr).unwrap(),
+            serde_json::json!("altGr")
+        );
     }
 
     #[test]

@@ -76,6 +76,27 @@ public static class Native {
     mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(70);
     mouse_event(4, 0, 0, 0, UIntPtr.Zero);
   }
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  public static void KeyPress(byte vk) {
+    keybd_event(vk, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(40);
+    keybd_event(vk, 0, 2, UIntPtr.Zero);
+  }
+  public static void ShiftA() {
+    keybd_event(0x10, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
+    KeyPress(0x41);
+    System.Threading.Thread.Sleep(40);
+    keybd_event(0x10, 0, 2, UIntPtr.Zero);
+  }
+  public static void CtrlC() {
+    keybd_event(0x11, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
+    KeyPress(0x43);
+    System.Threading.Thread.Sleep(40);
+    keybd_event(0x11, 0, 2, UIntPtr.Zero);
+  }
+  public static void WheelAt(int x, int y, int delta) {
+    SetCursorPos(x, y); System.Threading.Thread.Sleep(100);
+    mouse_event(0x0800, 0, 0, (uint)delta, UIntPtr.Zero);
+  }
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   public static extern IntPtr FindWindow(string cls, string title);
   [StructLayout(LayoutKind.Sequential)]
@@ -305,6 +326,51 @@ try {
 Run-Replay "dryrun-resized" @("--dry-run")
 Run-Replay "real-resized" @()
 Run-Replay "fallback-resized" @("--allow-coordinate-fallback")
+
+# ---- 键盘（Shift 大写 / Ctrl 快捷键）与滚轮方向录制验证 ----
+Get-Process AutoTarget -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 1
+$win = Start-Target 100 100 460 340
+if (-not $win) { Add-Row "键盘/滚轮目标窗口" "❌ 未找到窗口"; Fail-Flag }
+else {
+  $kbJob = Start-Job -ScriptBlock {
+    param($cliPath, $outDir)
+    & $cliPath record -o "$outDir\win-kb.json" --name kb --max-seconds 10 `
+      >"$outDir\record-kb.out.log" 2>"$outDir\record-kb.err.log"
+    $LASTEXITCODE
+  } -ArgumentList $cli, $out
+  Start-Sleep -Seconds 3
+  [Native]::Click($win.TxtX, $win.TxtY)
+  Start-Sleep -Milliseconds 300
+  [Native]::ShiftA()
+  Start-Sleep -Milliseconds 400
+  [Native]::CtrlC()
+  Start-Sleep -Milliseconds 400
+  [Native]::WheelAt($win.TxtX, $win.TxtY, 120)
+  Start-Sleep -Milliseconds 300
+  [Native]::WheelAt($win.TxtX, $win.TxtY, -120)
+  [void](Wait-Job $kbJob -Timeout 30)
+  $kbRc = Receive-Job $kbJob
+  Remove-Job $kbJob -Force
+  if ($kbRc -ne 0 -or -not (Test-Path "$out\win-kb.json")) {
+    Add-Row "键盘/滚轮录制" "❌ FAIL exit=$kbRc"; Fail-Flag
+  } else {
+    $kj = Get-Content "$out\win-kb.json" -Raw | ConvertFrom-Json
+    $types = @($kj.steps | Where-Object { $_.action.type -eq "typeText" } | ForEach-Object { $_.action.text }) -join ""
+    $raws = @($kj.steps | Where-Object { $_.action.type -eq "rawKey" })
+    $scrolls = @($kj.steps | Where-Object { $_.action.type -eq "scroll" })
+    if ($types -ceq "A") { Add-Row "Shift+A 录制为大写 A" "✅" }
+    else { Add-Row "Shift+A 录制为大写 A" "❌ 实际文本=[$types]"; Fail-Flag }
+    if ($raws.Count -ge 1) { Add-Row "Ctrl+C 录制为 RawKey" "✅" }
+    else { Add-Row "Ctrl+C 录制为 RawKey" "❌ 未生成 RawKey"; Fail-Flag }
+    $dirs = @($scrolls | ForEach-Object { $_.action.direction }) -join ","
+    if ($dirs -ceq "up,down") { Add-Row "滚轮方向 up/down" "✅" }
+    else { Add-Row "滚轮方向 up/down" "❌ 实际=$dirs（数量 $($scrolls.Count)）"; Fail-Flag }
+    & $cli replay "$out\win-kb.json" >"$out\replay-kb.log" 2>&1
+    if ($LASTEXITCODE -eq 0) { Add-Row "键盘/滚轮回放" "✅ PASS" }
+    else { Add-Row "键盘/滚轮回放" "❌ FAIL exit=$LASTEXITCODE"; Fail-Flag }
+  }
+}
 
 "## Windows 结果`n`n| 用例 | 结果 |`n|---|---|" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 Get-Content $table | Add-Content -Path $env:GITHUB_STEP_SUMMARY

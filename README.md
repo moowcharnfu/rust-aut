@@ -33,7 +33,7 @@
 - `objc2-app-kit`：前台应用查询与应用激活。
 - `windows` / `atspi` / `x11rb`：Windows UIA、Linux AT-SPI 与 X11 后端。
 
-`.cargo/config.toml` 设置 `MACOSX_DEPLOYMENT_TARGET=10.15`，并分别将 Intel 链接目标固定为 10.15、Apple Silicon 固定为 11.0。当前 GitHub Actions 分别构建 macOS Intel、Apple Silicon、Windows x64 和 Linux x64 安装包，未运行格式、Clippy 和单测检查，也未合并 macOS Universal Binary。本地可使用下文脚本构建 Universal Binary。
+`.cargo/config.toml` 设置 `MACOSX_DEPLOYMENT_TARGET=10.15`，并分别将 Intel 链接目标固定为 10.15、Apple Silicon 固定为 11.0。当前 GitHub Actions 在发布流水线分别构建 macOS Intel、Apple Silicon、Windows x64 和 Linux x64 安装包（未合并 Universal Binary）；主干 `Quality Gate` 工作流负责格式、Clippy 和三平台 `cargo test` 与编译检查。本地可使用下文脚本构建 Universal Binary。
 
 ## 权限
 
@@ -75,7 +75,7 @@ cargo build --release --locked --bin rust-aut
 
 桌面端默认脚本目录为 `~/rust-aut/scripts`。录制和回放仍在后台线程执行，UI 不会阻塞。前端由 Rust 启动的回环静态服务器提供，不依赖外部 Node 服务。
 
-macOS 的回放输入（键盘、文本、鼠标、光标及 Enigo 初始化）通过主队列执行。后台线程等待单次输入最多 5 秒，且受回放总时限约束。排队中的请求超时后不再执行，已开始的输入等待系统调用返回。桌面端停止按钮会取消排队输入，正在执行的系统调用返回后才停止后续输入。主队列持续阻塞时回放可能失败，真实输入仍需在已授权的桌面环境验证。
+macOS 的回放输入（键盘、文本、鼠标、光标及 Enigo 初始化）通过主队列执行。后台线程等待单次输入最多 5 秒，且受回放总时限约束。排队中的请求超时后不再执行，已开始的输入等待系统调用返回。桌面端停止按钮会取消排队输入，正在执行的系统调用返回后才停止后续输入。主队列持续阻塞时回放可能失败，真实输入仍需在已授权的桌面环境验证。macOS 应用激活的轮询、`osascript` 子进程等待与间隔 sleep 在后台线程执行，主队列只承担单次 `activateWithOptions`/`isActive` 等瞬时调用。
 
 > 非英文系统请使用 `inspect` 或 `doctor` 确认应用的本地化名称，例如 Calculator 可能显示为“计算器”；脚本中的 `app.name` 需与 `NSRunningApplication.localizedName` 一致。计算器示例先点击 Identifier `_NS:407` 清空历史输入，避免 `C`/`AC` 标题随状态变化导致定位失败。
 
@@ -180,7 +180,7 @@ Safari 需在“开发”菜单允许来自 Apple Events 的 JavaScript。该 Pr
 - `typeText`：Unicode 文本。
 - `typeSecret`：安全输入框运行时密码占位，不记录明文；桌面端回放时输入，CLI 从 `RUST_AUT_SECRET_<KEY>` 读取。
 - `key`：命名按键。
-- `rawKey`：平台专属键码（macOS 虚拟键码、Windows 扫描码、Linux X11 键码）与修饰键。
+- `rawKey`：平台专属键码（macOS 虚拟键码 0..127、Windows 扫描码 1..255、Linux X11 键码 8..255）与修饰键（`shift`/`control`/`option`/`command`；`altGr` 仅限 Linux 脚本，回放按 X11 keycode 108 触发 MOD5）。
 - `wait`：显式等待。
 - `assert`：存在性、属性值断言。
 

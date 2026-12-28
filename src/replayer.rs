@@ -387,6 +387,7 @@ fn validate_input_anchors(script: &Script) -> Result<()> {
             | Action::Key { .. }
             | Action::RawKey { .. }
             | Action::Drag { .. }
+            | Action::Scroll { .. }
                 if !anchored =>
             {
                 bail!(
@@ -1479,6 +1480,16 @@ fn modifier_key(modifier: Modifier) -> Key {
         Modifier::Control => Key::Control,
         Modifier::Option => Key::Alt,
         Modifier::Command => Key::Meta,
+        // 仅作非 Linux 平台兜底映射；validate_modifiers 已禁止非 Linux 脚本使用 AltGr。
+        Modifier::AltGr => Key::Alt,
+    }
+}
+
+fn set_modifier_state(enigo: &ReplayInput, modifier: Modifier, direction: Direction) -> Result<()> {
+    match modifier {
+        #[cfg(target_os = "linux")]
+        Modifier::AltGr => enigo.raw(108, direction),
+        _ => enigo.key(modifier_key(modifier), direction),
     }
 }
 
@@ -1492,7 +1503,7 @@ impl HeldModifiers<'_> {
         let mut first_error = None;
         let mut failed = Vec::new();
         for modifier in self.pressed.drain(..).rev() {
-            if let Err(error) = self.enigo.key(modifier_key(modifier), Direction::Release) {
+            if let Err(error) = set_modifier_state(self.enigo, modifier, Direction::Release) {
                 first_error.get_or_insert_with(|| anyhow!("释放修饰键失败: {error}"));
                 failed.push(modifier);
             }
@@ -1521,7 +1532,7 @@ fn with_modifiers(
     };
     for modifier in modifiers {
         check_replay_progress(stop, deadline)?;
-        if let Err(error) = held.enigo.key(modifier_key(*modifier), Direction::Press) {
+        if let Err(error) = set_modifier_state(held.enigo, *modifier, Direction::Press) {
             let press_error = anyhow!("按下修饰键失败: {error}");
             let release_result = held.release();
             return match release_result {
@@ -2068,5 +2079,24 @@ mod tests {
             "secret-title"
         );
         assert_eq!(redact_assert_value("AXTitle", None), "None");
+    }
+
+    #[test]
+    fn scroll_without_anchor_is_rejected_by_input_anchor_validator() {
+        let script = Script {
+            version: crate::script::SCRIPT_VERSION,
+            name: None,
+            platform: Some("linux".to_string()),
+            recorded_at: 0,
+            steps: vec![Step {
+                action: Action::Scroll {
+                    direction: Some("down".to_string()),
+                    amount: 1,
+                },
+                delay_ms: 0,
+            }],
+        };
+        assert!(validate_input_anchors(&script).is_err());
+        assert!(script.validate().is_err());
     }
 }

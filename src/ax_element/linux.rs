@@ -442,6 +442,12 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
         if attributes.map_state != x11rb::protocol::xproto::MapState::VIEWABLE {
             continue;
         }
+        // 跳过 InputOnly 覆盖层与 override-redirect 弹出层：它们不对应独立业务应用窗口。
+        if attributes.class == x11rb::protocol::xproto::WindowClass::INPUT_ONLY
+            || attributes.override_redirect
+        {
+            continue;
+        }
         let geometry = connection
             .get_geometry(window)
             .map_err(|error| AXError::Failed(error.to_string()))?
@@ -465,19 +471,22 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
                 .reply()
                 .map_err(|error| AXError::Failed(error.to_string()))?
                 .atom;
-            let pid_reply = connection
-                .get_property(
-                    false,
-                    window,
-                    pid_atom,
-                    x11rb::protocol::xproto::Atom::from(6_u32),
-                    0,
-                    1,
-                )
-                .map_err(|error| AXError::Failed(error.to_string()))?
-                .reply()
-                .map_err(|error| AXError::Failed(error.to_string()))?;
-            return Ok(property_pid(&pid_reply));
+            // 顶层命中窗口无 _NET_WM_PID（如桌面组件/壁纸窗）时继续向下层窗口查找，
+            // 不立即返回 Ok(None) 放弃整个命中检测。
+            if let Ok(pid_cookie) = connection.get_property(
+                false,
+                window,
+                pid_atom,
+                x11rb::protocol::xproto::Atom::from(6_u32),
+                0,
+                1,
+            ) {
+                if let Ok(pid_reply) = pid_cookie.reply() {
+                    if let Some(pid) = property_pid(&pid_reply) {
+                        return Ok(Some(pid));
+                    }
+                }
+            }
         }
     }
     Ok(None)
@@ -599,9 +608,9 @@ impl AXElement {
                 let node = accessible(&connection, &object).await?;
                 let value = match name {
                     "AXRole" => Some(role_name(node.get_role().await?).to_owned()),
-                    "AXRoleDescription" | "AXSubrole" => {
-                        Some(role_name(node.get_role().await?).to_owned())
-                    }
+                    "AXRoleDescription" => Some(role_name(node.get_role().await?).to_owned()),
+                    // AT-SPI 无独立 Subrole 概念：不返回 role_name，避免污染硬过滤与焦点身份比对。
+                    "AXSubrole" => None,
                     "AXTitle" | "AXName" => Some(node.name().await?),
                     "AXDescription" | "AXHelp" => Some(node.description().await?),
                     // AT-SPI 无独立的 identifier/domIdentifier 属性：用 name 兜底会

@@ -34,6 +34,8 @@ const COMMAND: u64 = 0x0010_0000;
 const SHIFT: u64 = 0x0002_0000;
 const CONTROL: u64 = 0x0004_0000;
 const OPTION: u64 = 0x0008_0000;
+#[cfg(target_os = "linux")]
+const ALTGR_FLAG: u64 = 0x0001_0000;
 const EVENT_QUEUE_CAPACITY: usize = 2_048;
 /// 录制期间按下 ESC 立即停止，不写入脚本，避免焦点丢失时无法停止。
 /// Linux 走 XInput2 原始 keycode，由 X11_ESCAPE_KEYCODE 判定，故此处不参与编译。
@@ -1488,6 +1490,10 @@ fn modifiers_from_flags(flags: u64) -> Vec<Modifier> {
     if flags & COMMAND != 0 {
         modifiers.push(Modifier::Command);
     }
+    #[cfg(target_os = "linux")]
+    if flags & ALTGR_FLAG != 0 {
+        modifiers.push(Modifier::AltGr);
+    }
     modifiers
 }
 
@@ -1531,17 +1537,15 @@ fn special_key(key_code: u16) -> Option<&'static str> {
         119 => "end",
         116 => "pageup",
         121 => "pagedown",
-        // 以下 4 个是 map_windows_key 复用的合成键码：仅 Windows 录制会产出。
-        // macOS 上 113/114 对应 F15/Help 物理键，且 enigo macOS 不支持
-        // Insert/Numlock/ScrollLock，故不在此平台映射，保持 RawKey 回放。
+        // 以下 3 个是 map_windows_key 复用的合成键码：仅 Windows 录制会产出。
+        // macOS 上 113 对应 F15 物理键；Insert/Numlock 在 enigo Windows 有对应 Key 变体，
+        // ScrollLock 在 Windows 走 RawKey 扫描码（VK_SCROLL 不映射）。
         #[cfg(target_os = "windows")]
         114 => "insert",
         #[cfg(target_os = "windows")]
         113 => "capslock",
         #[cfg(target_os = "windows")]
         112 => "numlock",
-        #[cfg(target_os = "windows")]
-        110 => "scrolllock",
         122 => "f1",
         120 => "f2",
         99 => "f3",

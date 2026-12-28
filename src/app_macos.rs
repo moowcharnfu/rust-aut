@@ -146,51 +146,77 @@ fn activate_with_timeout(
     pid: i32,
     timeout: Duration,
     stop: Arc<AtomicBool>,
-    deadline: Instant,
-) -> Result<()> {
-    super::check_progress(&stop, deadline)?;
-    if NSThread::isMainThread_class() {
-        return activate_now(pid, timeout, &stop, deadline);
-    }
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let activation_deadline = Instant::now() + timeout;
-    // 激活 worker 用独立取消标志，避免把"激活超时"与"回放停止"混用同一标志：
-    // 置位独立标志只会让 activate_now 提前退出，不影响回放级 stop，后续
-    // check_progress 报错时仍报告真实的超时原因而非"用户中断"。
-    let activation_cancel = Arc::new(AtomicBool::new(false));
-    // 闭包 move 捕获需克隆 Arc：外层超时分支（177 行）还要置位同一标志，
-    // 不能把原 Arc 移入闭包（Arc 非 Copy）。克隆共享同一原子位，语义不变。
-    let worker_cancel = Arc::clone(&activation_cancel);
-    DispatchQueue::main().exec_async(move || {
-        let remaining = activation_deadline.saturating_duration_since(Instant::now());
-        let result = if remaining.is_zero() {
-            Err(anyhow::anyhow!("主线程激活任务已过期"))
-        } else {
-            activate_now(pid, remaining, &worker_cancel, deadline)
-        };
-        let _ = sender.send(result);
-    });
-    let wait = (timeout + Duration::from_secs(1)).min(super::remaining_budget(deadline)?);
-    let result = match receiver.recv_timeout(wait) {
-        Ok(result) => result,
-        Err(_) => {
-            // 超时后主线程继续回放，但主队列 worker 可能仍在执行。
-            // 置位独立取消标志让 activate_now 检测到后尽早退出，
-            // 消除两个执行流同时操作激活状态的竞态窗口。
-            activation_cancel.store(true, Ordering::SeqCst);
-            return Err(anyhow::anyhow!("主线程激活应用超时"));
-        }
-    };
-    super::check_progress(&stop, deadline)?;
-    result
-}
-
-fn activate_now(
-    pid: i32,
-    timeout: Duration,
-    stop: &AtomicBool,
     replay_deadline: Instant,
 ) -> Result<()> {
+    super::check_progress(&stop, replay_deadline)?;
+    let deadline = (Instant::now() + timeout).min(replay_deadline);
+    if NSThread::isMainThread_class() {
+        let started = Instant::now();
+        let mut fallback_attempted = false;
+        loop {
+            super::check_stop(&stop)?;
+            let (is_active, activated) = activate_once_on_main(pid)?;
+            if is_active {
+                return Ok(());
+            }
+            if !fallback_attempted {
+                if !activated || started.elapsed() >= Duration::from_millis(300) {
+                    if let Err(error) = activate_with_applescript(pid, &stop, replay_deadline) {
+                        log::warn!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");
+                    }
+                    fallback_attempted = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        bail!("激活应用超时，PID={pid}");
+    }
+    let started = Instant::now();
+    let mut fallback_attempted = false;
+    loop {
+        if Instant::now() >= replay_deadline {
+            super::check_progress(&stop, replay_deadline)?;
+        }
+        super::check_stop(&stop)?;
+        let activated = run_on_main_queue(Duration::from_millis(500), || activate_once_on_main(pid));
+        if let Ok((true, _)) = activated {
+            return Ok(());
+        }
+        if !fallback_attempted {
+            let failed_fast = activated.as_ref().map(|(_, value)| !*value).unwrap_or(false);
+            if failed_fast || started.elapsed() >= Duration::from_millis(300) {
+                if let Err(error) = activate_with_applescript(pid, &stop, replay_deadline) {
+                    log::warn!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");
+                }
+            }
+            fallback_attempted = true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("激活应用超时，PID={pid}")
+}
+
+fn run_on_main_queue<T, F>(timeout: Duration, operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::sync_channel(1);
+    DispatchQueue::main().exec_async(move || {
+        let _ = sender.send(operation());
+    });
+    receiver
+        .recv_timeout(timeout)
+        .with_context(|| "主线程激活任务超时或主队列不可用")
+}
+
+fn activate_once_on_main(pid: i32) -> Result<(bool, bool)> {
     let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .with_context(|| format!("应用不存在或已退出，PID={pid}"))?;
     let workspace = NSWorkspace::sharedWorkspace();
@@ -206,38 +232,19 @@ fn activate_now(
             current_application.yieldActivationToApplication(&application);
         }
     }
-    let started = Instant::now();
-    let deadline = (started + timeout).min(replay_deadline);
-    let mut fallback_attempted = false;
-    loop {
-        super::check_progress(stop, deadline)?;
-        if application.isActive() {
-            return Ok(());
-        }
-        if !fallback_attempted {
-            let activated = application.activateWithOptions(options);
-            if !activated || started.elapsed() >= Duration::from_millis(300) {
-                if let Err(error) = activate_with_applescript(&application, stop, deadline) {
-                    log::warn!("警告：AppleScript 激活回退失败，继续等待原生激活: {error:#}");
-                }
-                fallback_attempted = true;
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    bail!("激活应用超时，PID={pid}")
+    let active = application.isActive();
+    let activated = if active {
+        false
+    } else {
+        application.activateWithOptions(options)
+    };
+    Ok((active || application.isActive(), activated))
 }
 
-fn activate_with_applescript(
-    application: &NSRunningApplication,
-    stop: &AtomicBool,
-    deadline: Instant,
-) -> Result<()> {
-    super::check_progress(stop, deadline)?;
-    let target = application
+fn applescript_target_on_main(pid: i32) -> Result<String> {
+    let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .with_context(|| format!("应用不存在或已退出，PID={pid}"))?;
+    application
         .bundleIdentifier()
         .map(|identifier| format!("id {}", applescript_string(&identifier.to_string())))
         .or_else(|| {
@@ -245,7 +252,16 @@ fn activate_with_applescript(
                 .localizedName()
                 .map(|name| applescript_string(&name.to_string()))
         })
-        .context("无法确定激活目标")?;
+        .context("无法确定激活目标")
+}
+
+fn activate_with_applescript(pid: i32, stop: &AtomicBool, replay_deadline: Instant) -> Result<()> {
+    super::check_progress(stop, replay_deadline)?;
+    let target = if NSThread::isMainThread_class() {
+        applescript_target_on_main(pid)?
+    } else {
+        run_on_main_queue(Duration::from_secs(1), move || applescript_target_on_main(pid))??
+    };
     let mut child = Command::new("osascript");
     crate::session::sanitize_browser_command(&mut child);
     let mut child = child
@@ -256,12 +272,18 @@ fn activate_with_applescript(
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("调用 osascript 激活应用失败")?;
-    let deadline = Instant::now() + Duration::from_secs(1).min(super::remaining_budget(deadline)?);
+    let command_deadline =
+        Instant::now() + Duration::from_secs(1).min(super::remaining_budget(replay_deadline)?);
     loop {
-        if let Err(error) = super::check_progress(stop, deadline) {
+        if let Err(error) = super::check_stop(stop) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
+        }
+        if Instant::now() >= replay_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            super::check_progress(stop, replay_deadline)?;
         }
         if let Some(status) = child.try_wait().context("等待 osascript 激活失败")? {
             if !status.success() {
@@ -269,7 +291,7 @@ fn activate_with_applescript(
             }
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= command_deadline {
             let _ = child.kill();
             let _ = child.wait();
             bail!("osascript 激活应用超时");
@@ -284,7 +306,7 @@ fn applescript_string(value: &str) -> String {
 
 fn wait_for_command(child: &mut Child, stop: &AtomicBool, deadline: Instant) -> Result<ExitStatus> {
     loop {
-        if let Err(error) = super::check_progress(stop, deadline) {
+        if let Err(error) = super::check_stop(stop) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
@@ -544,4 +566,29 @@ pub fn open_privacy_pane(kind: &str) -> Result<()> {
         bail!("打开系统设置失败，退出码 {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_local_deadline_reports_local_timeout_not_hour_budget() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 2")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = wait_for_command(
+            &mut child,
+            &AtomicBool::new(false),
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("启动应用命令超时"), "实际错误: {text}");
+        assert!(!text.contains("一小时"));
+    }
 }

@@ -529,9 +529,18 @@ fn check_ax_progress_or_stop(deadline: Option<Instant>, stop: Option<&AtomicBool
 }
 
 /// 目标是否把该属性当作硬过滤条件；是则必须真的读到值才能判断匹配。
+/// 旧版本在 Windows/Linux 把 role_name 写进了 target.subrole（如 subrole == role），
+/// 这类冗余 subrole 不提供额外区分度，按无 subrole 处理以兼容旧脚本回放。
+fn effective_subrole(target: &Target) -> Option<&str> {
+    target
+        .subrole
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != target.role)
+}
+
 fn attr_required(target: &Target, name: &str) -> bool {
     match name {
-        SUBROLE => target.subrole.is_some(),
+        SUBROLE => effective_subrole(target).is_some(),
         ROLE_DESCRIPTION => target.role_description.is_some(),
         TITLE => target.title.is_some(),
         IDENTIFIER => target.identifier.is_some(),
@@ -1069,7 +1078,7 @@ fn path_attributes_match(target: &Target, info: &ElementInfo) -> bool {
         target.identifier.as_deref().unwrap_or_default(),
         &info.identifier,
     ) && same(target.title.as_deref().unwrap_or_default(), &info.title)
-        && same(target.subrole.as_deref().unwrap_or_default(), &info.subrole)
+        && same(effective_subrole(target).unwrap_or_default(), &info.subrole)
         && same(
             target.description.as_deref().unwrap_or_default(),
             &info.description,
@@ -1106,7 +1115,7 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
             return f64::NEG_INFINITY;
         }
     }
-    if let Some(expected) = &target.subrole {
+    if let Some(expected) = effective_subrole(target) {
         if info.subrole.as_ref() != Some(expected) {
             return f64::NEG_INFINITY;
         }
@@ -1155,7 +1164,7 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     if target.window_title.is_some() {
         score += 2.0;
     }
-    if target.subrole.is_some() {
+    if effective_subrole(target).is_some() {
         score += 1.0;
     }
     if target.description.is_some() {
@@ -1736,6 +1745,31 @@ mod tests {
         info.title = Some("Go".to_owned());
         info.window_title = Some("Other".to_owned());
         assert_eq!(score(&target, &info, &neutral_geo()), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn redundant_legacy_subrole_is_not_a_hard_filter() {
+        let target = Target {
+            role: "AXButton".to_owned(),
+            subrole: Some("AXButton".to_owned()),
+            ..Target::default()
+        };
+        assert_eq!(effective_subrole(&target), None);
+        assert!(!attr_required(&target, SUBROLE));
+        let info = ElementInfo {
+            role: "AXButton".to_owned(),
+            subrole: None,
+            ..empty_info()
+        };
+        assert!(score(&target, &info, &neutral_geo()) > f64::NEG_INFINITY);
+
+        let mac_target = Target {
+            role: "AXTextField".to_owned(),
+            subrole: Some("AXSecureTextField".to_owned()),
+            ..Target::default()
+        };
+        assert_eq!(effective_subrole(&mac_target), Some("AXSecureTextField"));
+        assert!(attr_required(&mac_target, SUBROLE));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 name: Quality Gate
 
-# 主干质量门禁：fmt / clippy / test + 三平台编译检查。
+# 主干质量门禁：fmt / clippy / 三平台单测 + 三平台编译检查。
 # 不参与打包发布（release.yml 负责），仅在 push main 与 PR 时拦截
 # 回归，避免"问题进主干后再补 fix(build)"的记录。
 on:
@@ -125,3 +125,7 @@ jobs:
       - name: Compile check
         shell: bash
         run: cargo check --all-targets --locked
+
+      - name: Unit tests (${{ matrix.os }})
+        shell: bash
+        run: cargo test --locked -- --test-threads=4
