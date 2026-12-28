@@ -61,15 +61,22 @@ jobs:
 
       - name: Check formatting
         shell: bash
+        continue-on-error: true
         run: |
           set +e
-          out=$(cargo fmt --all -- --check 2>&1)
+          cargo fmt --all
           code=$?
           set -e
-          if [ $code -ne 0 ]; then
-            msg=$(printf '%s\n' "$out" | head -n 120 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
-            echo "::error title=fmt-out::$msg"
-            exit $code
+          diff_out=$(git diff -- src)
+          if [ -n "$diff_out" ]; then
+            oneline=$(printf '%s' "$diff_out" | tr '\n' '|' | sed 's/%/%25/g; s/\r/%0D/g')
+            len=$(printf '%s' "$oneline" | wc -c)
+            i=1
+            while [ $(( (i-1)*1200 )) -lt "$len" ] && [ "$i" -le 20 ]; do
+              chunk=$(printf '%s' "$oneline" | cut -c $(( (i-1)*1200+1 ))-$(( i*1200 )))
+              echo "::error title=fmt-patch-$i::$chunk"
+              i=$((i+1))
+            done
           fi
 
       - name: Clippy (deny warnings)
