@@ -87,11 +87,11 @@ extern "C" {
     );
 }
 
-/// CGEventTap 的 mach 端口：回调与 RunLoop 同线程，在 add_source 前写入、
-/// 回调内读取，用于 Tap 被系统禁用后的重启用。不用回调首参 proxy 重启用——
-/// CGEventTapProxy 与 CGEventTapCreate 返回的 CFMachPortRef 是两个 typedef，
-/// Apple 文档只承诺 proxy 可传给 CGEventTapPostEvent，用 tap 自身的端口句柄
-/// 重启用是 CGEventTapEnable 的标准用法，类型契约明确。
+// CGEventTap 的 mach 端口：回调与 RunLoop 同线程，在 add_source 前写入、
+// 回调内读取，用于 Tap 被系统禁用后的重启用。不用回调首参 proxy 重启用——
+// CGEventTapProxy 与 CGEventTapCreate 返回的 CFMachPortRef 是两个 typedef，
+// Apple 文档只承诺 proxy 可传给 CGEventTapPostEvent，用 tap 自身的端口句柄
+// 重启用是 CGEventTapEnable 的标准用法，类型契约明确。
 #[cfg(target_os = "macos")]
 thread_local! {
     static TAP_PORT: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
