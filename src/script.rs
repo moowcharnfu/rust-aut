@@ -1315,26 +1315,24 @@ mod tests {
             name: None,
             platform: Some(platform.to_string()),
             recorded_at: 0,
-            steps: vec![
-                Step {
-                    action: Action::Click {
-                        target: Target {
-                            app: Some(AppRef {
-                                name: "app".to_owned().to_string(),
-                                pid: None,
-                                process_start: None,
-                                bundle_id: None,
-                            }),
-                            role: "AXButton".to_owned().to_string(),
-                            ..Target::default()
-                        },
-                        click_count: 1,
-                        button: MouseButton::Left,
-                        modifiers,
+            steps: vec![Step {
+                action: Action::Click {
+                    target: Target {
+                        app: Some(AppRef {
+                            name: "app".to_owned().to_string(),
+                            pid: None,
+                            process_start: None,
+                            bundle_id: None,
+                        }),
+                        role: "AXButton".to_owned().to_string(),
+                        ..Target::default()
                     },
-                    delay_ms: 0,
+                    click_count: 1,
+                    button: MouseButton::Left,
+                    modifiers,
                 },
-            ],
+                delay_ms: 0,
+            }],
         };
         assert!(anchored_linux_with("linux", vec![Modifier::AltGr])
             .validate()
@@ -1342,7 +1340,10 @@ mod tests {
         assert!(anchored_linux_with("windows", vec![Modifier::AltGr])
             .validate()
             .is_err());
-        assert_eq!(serde_json::to_value(Modifier::AltGr).unwrap(), serde_json::json!("altGr"));
+        assert_eq!(
+            serde_json::to_value(Modifier::AltGr).unwrap(),
+            serde_json::json!("altGr")
+        );
     }
 
     #[test]

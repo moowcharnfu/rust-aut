@@ -61,7 +61,6 @@ jobs:
 
       - name: Check formatting
         shell: bash
-        continue-on-error: true
         run: |
           set +e
           cargo fmt --all
@@ -77,6 +76,7 @@ jobs:
               echo "::error title=fmt-patch-$i::$chunk"
               i=$((i+1))
             done
+            exit 1
           fi
 
       - name: Clippy (deny warnings)
