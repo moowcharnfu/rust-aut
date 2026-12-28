@@ -143,7 +143,6 @@ pub fn replay_with_secrets(
         bail!("--strict 与 --allow-coordinate-fallback 不能同时使用");
     }
     script.validate()?;
-    crate::input::ensure_supported()?;
     if script
         .platform
         .as_deref()
@@ -220,6 +219,7 @@ pub fn replay_with_secrets(
     if scaled_total > MAX_TOTAL_DELAY_MS {
         bail!("按当前速度缩放后的总等待时间超过一小时上限");
     }
+    crate::input::ensure_supported()?;
     let replay_deadline = Instant::now() + Duration::from_millis(MAX_TOTAL_DELAY_MS);
 
     let started = Instant::now();
