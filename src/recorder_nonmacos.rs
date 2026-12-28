@@ -299,7 +299,9 @@ fn record_events(
         // Windows lpKeyState 约定：高位置 0x80 表示按下，低位 0x01 仅为切换态
         // （CapsLock/NumLock/ScrollLock）。GetAsyncKeyState 返回值 i16 的负数位
         // （0x8000）才是当前物理按住状态，低位 1 只是自上次查询后的边沿位。
-        let pressed = [0x10_u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+        let pressed = [
+            0x10_u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+        ];
         for vk in pressed {
             if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
                 state[vk as usize] = 0x80;

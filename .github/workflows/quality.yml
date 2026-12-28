@@ -62,16 +62,13 @@ jobs:
       - name: Check formatting
         shell: bash
         run: |
-          # GitHub Actions 默认 bash 带 -e（errexit），失败的赋值会让脚本立即
-          # 终止、后续诊断不执行；这里显式 set +e 捕获退出码与输出。
           set +e
           out=$(cargo fmt --all -- --check 2>&1)
           code=$?
           set -e
-          echo "::warning title=fmt-status::cargo fmt exit code = $code"
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | head -30 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::warning title=fmt-out::$(printf '%s' "$line" | cut -c1-200)"
+            printf '%s\n' "$out" | head -n 160 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::warning title=fmt-out::$(printf '%s' "$line" | cut -c1-230)"
             done
             exit $code
           fi
@@ -124,8 +121,31 @@ jobs:
 
       - name: Compile check
         shell: bash
-        run: cargo check --all-targets --locked
+        run: |
+          set +e
+          out=$(cargo check --all-targets --locked 2>&1)
+          code=$?
+          set -e
+          if [ $code -ne 0 ]; then
+            printf '%s\n' "$out" | rg '^(error|warning)|^\s*-->' | head -n 80 | while IFS= read -r line; do
+              echo "::warning title=check-out::$(printf '%s' "$line" | cut -c1-230)"
+            done
+            printf '%s\n' "$out" | tail -n 40
+            exit $code
+          fi
+          printf '%s\n' "$out" | tail -n 10
 
       - name: Unit tests (${{ matrix.os }})
         shell: bash
-        run: cargo test --locked -- --test-threads=4
+        run: |
+          set +e
+          out=$(cargo test --locked -- --test-threads=4 2>&1)
+          code=$?
+          set -e
+          printf '%s\n' "$out" | tail -n 60
+          if [ $code -ne 0 ]; then
+            printf '%s\n' "$out" | rg '^(error|failures:|test .* FAILED)|panicked|assertion' | head -n 80 | while IFS= read -r line; do
+              echo "::warning title=test-out::$(printf '%s' "$line" | cut -c1-230)"
+            done
+            exit $code
+          fi

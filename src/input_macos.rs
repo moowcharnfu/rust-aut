@@ -37,9 +37,7 @@ struct MainInputInner {
 
 impl MainInputInner {
     fn input_mut(&mut self) -> Result<&mut Enigo> {
-        self.input
-            .as_mut()
-            .context("macOS 输入会话未初始化或已关闭")
+        self.input.as_mut().context("macOS 输入会话未初始化或已关闭")
     }
 }
 
