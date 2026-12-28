@@ -181,8 +181,9 @@ fn activate_with_timeout(
             super::check_progress(&stop, replay_deadline)?;
         }
         super::check_stop(&stop)?;
-        let activated =
-            run_on_main_queue(Duration::from_millis(500), move || activate_once_on_main(pid));
+        let activated = run_on_main_queue(Duration::from_millis(500), move || {
+            activate_once_on_main(pid)
+        });
         if let Ok((true, _)) = activated {
             return Ok(());
         }
