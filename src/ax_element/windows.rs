@@ -18,8 +18,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsWindowVisible, GW_OWNER,
 };
 
 thread_local! {
