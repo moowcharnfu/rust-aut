@@ -264,7 +264,9 @@ fn activate_with_applescript(pid: i32, stop: &AtomicBool, replay_deadline: Insta
     let target = if NSThread::isMainThread_class() {
         applescript_target_on_main(pid)?
     } else {
-        run_on_main_queue(Duration::from_secs(1), move || applescript_target_on_main(pid))??
+        run_on_main_queue(Duration::from_secs(1), move || {
+            applescript_target_on_main(pid)
+        })??
     };
     let mut child = Command::new("osascript");
     crate::session::sanitize_browser_command(&mut child);

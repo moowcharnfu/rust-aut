@@ -75,7 +75,19 @@ jobs:
 
       - name: Clippy (deny warnings)
         shell: bash
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          set +e
+          out=$(cargo clippy --all-targets --locked -- -D warnings 2>&1)
+          code=$?
+          set -e
+          if [ $code -ne 0 ]; then
+            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error|warning:|-->' | head -n 100 | while IFS= read -r line; do
+              echo "::warning title=clippy-out::$(printf '%s' "$line" | cut -c1-230)"
+            done
+            printf '%s\n' "$out" | tail -n 30
+            exit $code
+          fi
+          printf '%s\n' "$out" | tail -n 5
 
       - name: Unit tests
         shell: bash
@@ -127,7 +139,7 @@ jobs:
           code=$?
           set -e
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | grep -E '^(error|warning)|-->' | head -n 80 | while IFS= read -r line; do
+            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error(\[E[0-9]+\])?:|warning:|-->' | head -n 80 | while IFS= read -r line; do
               echo "::warning title=check-out::$(printf '%s' "$line" | cut -c1-230)"
             done
             printf '%s\n' "$out" | tail -n 40
@@ -144,7 +156,7 @@ jobs:
           set -e
           printf '%s\n' "$out" | tail -n 60
           if [ $code -ne 0 ]; then
-            printf '%s\n' "$out" | grep -E '^(error|failures:|test .* FAILED)|panicked|assertion' | head -n 80 | while IFS= read -r line; do
+            printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'error(\[E[0-9]+\])?:|failures:|FAILED|panicked|assertion' | head -n 80 | while IFS= read -r line; do
               echo "::warning title=test-out::$(printf '%s' "$line" | cut -c1-230)"
             done
             exit $code

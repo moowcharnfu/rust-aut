@@ -1116,7 +1116,7 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
         }
     }
     if let Some(expected) = effective_subrole(target) {
-        if info.subrole.as_ref() != Some(expected) {
+        if info.subrole.as_deref() != Some(expected) {
             return f64::NEG_INFINITY;
         }
     }
