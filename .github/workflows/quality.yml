@@ -61,38 +61,10 @@ jobs:
 
       - name: Check formatting
         shell: bash
-        run: |
-          set +e
-          cargo fmt --all
-          code=$?
-          set -e
-          diff_out=$(git diff -- src)
-          if [ -n "$diff_out" ]; then
-            oneline=$(printf '%s' "$diff_out" | tr '\n' '|' | sed 's/%/%25/g; s/\r/%0D/g')
-            len=$(printf '%s' "$oneline" | wc -c)
-            i=1
-            while [ $(( (i-1)*1200 )) -lt "$len" ] && [ "$i" -le 20 ]; do
-              chunk=$(printf '%s' "$oneline" | cut -c $(( (i-1)*1200+1 ))-$(( i*1200 )))
-              echo "::error title=fmt-patch-$i::$chunk"
-              i=$((i+1))
-            done
-            exit 1
-          fi
+        run: cargo fmt --all -- --check
 
       - name: Clippy (deny warnings)
-        shell: bash
-        run: |
-          set +e
-          out=$(cargo clippy --all-targets --locked -- -D warnings 2>&1)
-          code=$?
-          set -e
-          if [ $code -ne 0 ]; then
-            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 6 'error(\[|:)|warning:' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
-            echo "::error title=clippy-out::$msg"
-            printf '%s\n' "$out" | tail -n 30
-            exit $code
-          fi
-          printf '%s\n' "$out" | tail -n 5
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Unit tests
         shell: bash
@@ -138,29 +110,8 @@ jobs:
 
       - name: Compile check
         shell: bash
-        run: |
-          set +e
-          out=$(cargo check --all-targets --locked 2>&1)
-          code=$?
-          set -e
-          if [ $code -ne 0 ]; then
-            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 8 'error(\[|:)|warning:' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
-            echo "::error title=check-out::$msg"
-            printf '%s\n' "$out" | tail -n 40
-            exit $code
-          fi
-          printf '%s\n' "$out" | tail -n 10
+        run: cargo check --all-targets --locked
 
       - name: Unit tests (${{ matrix.os }})
         shell: bash
-        run: |
-          set +e
-          out=$(cargo test --locked -- --test-threads=4 2>&1)
-          code=$?
-          set -e
-          printf '%s\n' "$out" | tail -n 60
-          if [ $code -ne 0 ]; then
-            msg=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E -A 8 'error(\[|:)|failures:|FAILED|panicked|assertion' | head -n 100 | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
-            echo "::error title=test-out::$msg"
-            exit $code
-          fi
+        run: cargo test --locked -- --test-threads=4
