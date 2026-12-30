@@ -696,7 +696,11 @@ impl ScriptBuilder {
             self.pending_secret_target = None;
             true
         } else {
-            self.ensure_not_secure(at)?
+            match self.ensure_not_secure(at)? {
+                // 焦点采样不稳定：跳过该次按键，保留此前已录步骤，不记录本键。
+                None => return Ok(()),
+                Some(secure) => secure,
+            }
         };
         if self.suppress_text {
             if secure {
@@ -789,15 +793,21 @@ impl ScriptBuilder {
         }
     }
 
-    fn ensure_not_secure(&mut self, at: Instant) -> Result<bool> {
+    fn ensure_not_secure(&mut self, at: Instant) -> Result<Option<bool>> {
         #[cfg(test)]
         if self.skip_secure_check {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let tracker = self.focus_tracker.as_ref().context("焦点追踪器未启动")?;
         let Some((identity, secure)) = tracker.status_at(at)? else {
+            // 焦点采样不稳定（按键前后样本不匹配或采样超时）多属可自愈瞬态，
+            // 与点击目标解析失败的容错口径一致：跳过该次按键、保留此前已录步骤，
+            // 而不是中止整场录制丢弃全部成果。上层据此跳过该按键。
             self.flush_text()?;
-            bail!("无法确认按键发生时的稳定焦点，拒绝保存可能不完整的脚本");
+            log::warn!(
+                "警告：按键焦点采样不稳定，已跳过该次按键，保留此前录制的步骤。"
+            );
+            return Ok(None);
         };
         self.ensure_anchor(&identity, at)?;
         let changed = self
@@ -821,7 +831,7 @@ impl ScriptBuilder {
             );
             self.warned_secure = true;
         }
-        Ok(self.secure_input)
+        Ok(Some(self.secure_input))
     }
 
     fn push_secret_placeholder(&mut self, target: Target, at: Instant) -> Result<()> {
@@ -1990,6 +2000,69 @@ mod tests {
             thread: Mutex::new(None),
         };
         assert!(tracker.status_at(at).unwrap().is_none());
+    }
+
+    #[test]
+    fn unstable_focus_sample_skips_key_instead_of_aborting() {
+        let at = Instant::now();
+        let before = FocusIdentity {
+            pid: 1,
+            role: "AXTextField".to_owned(),
+            subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        let after = FocusIdentity {
+            role: "AXTextArea".to_owned(),
+            ..before.clone()
+        };
+        // 前后样本身份不一致，status_at 判定焦点不稳定返回 None。
+        let tracker = FocusTracker {
+            history: Arc::new(Mutex::new(vec![
+                FocusSample {
+                    at: at - Duration::from_millis(20),
+                    valid_from: at - Duration::from_millis(25),
+                    status: Some((before, false)),
+                },
+                FocusSample {
+                    at: at + Duration::from_millis(20),
+                    valid_from: at + Duration::from_millis(15),
+                    status: Some((after, false)),
+                },
+            ])),
+            stop: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        };
+        let mut builder = ScriptBuilder {
+            focus_tracker: Some(Arc::new(tracker)),
+            own_pid: 9999,
+            ..ScriptBuilder::default()
+        };
+        // 旧行为在此 bail 中止整场录制；新行为应跳过该按键、保留已录步骤。
+        let result = builder.accept(RawEvent {
+            at,
+            kind: RawKind::Key {
+                key_code: 65,
+                raw_code: None,
+                flags: 0,
+                chars: Zeroizing::new("a".to_owned()),
+            },
+        });
+        assert!(
+            result.is_ok(),
+            "焦点采样不稳定应跳过按键而非中止录制：{result:?}"
+        );
+        assert_eq!(
+            builder.steps.len(),
+            0,
+            "被跳过的按键不应写入脚本"
+        );
     }
 
     #[test]

@@ -354,6 +354,8 @@ else {
   Remove-Job $kbJob -Force
   if ($kbRc -ne 0 -or -not (Test-Path "$out\win-kb.json")) {
     Add-Row "键盘/滚轮录制" "❌ FAIL exit=$kbRc"; Fail-Flag
+    Write-Host "--- record-kb stderr 尾部 ---"
+    Get-Content "$out\record-kb.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
   } else {
     $kj = Get-Content "$out\win-kb.json" -Raw | ConvertFrom-Json
     $types = @($kj.steps | Where-Object { $_.action.type -eq "typeText" } | ForEach-Object { $_.action.text }) -join ""
