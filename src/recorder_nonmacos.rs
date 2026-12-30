@@ -562,7 +562,7 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
             x_root: 0,
             y_root: 0,
             state: modifiers,
-            keycode: keycode as u32,
+            keycode,
             same_screen: 1,
         };
         let mut buffer = [0_i8; 64];
@@ -648,10 +648,10 @@ fn record_events(
                 // 由 recorder 的 SHIFT/CONTROL 位标志映射而来。
                 let mut modifiers = 0_u32;
                 if flags & SHIFT != 0 {
-                    modifiers |= x11_dl::xlib::ShiftMask as u32;
+                    modifiers |= x11_dl::xlib::ShiftMask;
                 }
                 if flags & CONTROL != 0 {
-                    modifiers |= x11_dl::xlib::ControlMask as u32;
+                    modifiers |= x11_dl::xlib::ControlMask;
                 }
                 let chars = lookup_key_char(event.detail, modifiers);
                 send_event(
