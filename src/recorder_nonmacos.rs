@@ -130,7 +130,9 @@ fn record_events(
 ) -> Result<()> {
     use std::cell::RefCell;
     use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ToUnicode};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, MapVirtualKeyW, ToUnicode, MAPVK_VK_TO_VSC_EX,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
         MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
@@ -182,6 +184,14 @@ fn record_events(
                 });
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
+            // 部分合成按键（如 keybd_event 显式传 bScan=0 或部分驱动事件）扫描码为 0，
+            // 原样写入 RawKey 会触发 Script::validate 的扫描码范围校验（Windows 要求 1..=255）
+            // 并中止整场录制；扫描码为 0 时按虚拟键码补映射取低字节扫描码。
+            let mut scan_code = event.scanCode as u16;
+            if scan_code == 0 && event.vkCode != 0 {
+                let mapped = unsafe { MapVirtualKeyW(event.vkCode, MAPVK_VK_TO_VSC_EX) };
+                scan_code = (mapped & 0xff) as u16;
+            }
             let state = to_unicode_key_state(event.vkCode);
             let mut buffer = [0_u16; 8];
             let length =
@@ -202,7 +212,7 @@ fn record_events(
                 at: Instant::now(),
                 kind: RawKind::Key {
                     key_code,
-                    raw_code: Some(event.scanCode as u16),
+                    raw_code: Some(scan_code),
                     flags: modifier_flags(),
                     chars,
                 },

@@ -211,6 +211,7 @@ if (-not $win) { Add-Row "启动 AutoTarget" "❌ 未找到窗口"; Fail-Flag; t
 # 改用 Start-Job 同步执行并经 Receive-Job 取 $LASTEXITCODE，绕开该 quirk
 $recordJob = Start-Job -ScriptBlock {
   param($cliPath, $outDir)
+  [Console]::OutputEncoding = [Text.Encoding]::UTF8
   & $cliPath record -o "$outDir\win-base.json" --name ci --max-seconds 10 `
     >"$outDir\record.out.log" 2>"$outDir\record.err.log"
   $LASTEXITCODE
@@ -227,7 +228,7 @@ if (Wait-Job $recordJob -Timeout 60) {
   } else {
     Add-Row "record 基准录制" "❌ FAIL exit=$recRc"; Fail-Flag
     Write-Host "--- record stderr 尾部 ---"
-    Get-Content "$out\record.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+    Get-Content "$out\record.err.log" -Tail 20 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
   }
 } else {
   Stop-Job $recordJob
@@ -335,6 +336,7 @@ if (-not $win) { Add-Row "键盘/滚轮目标窗口" "❌ 未找到窗口"; Fail
 else {
   $kbJob = Start-Job -ScriptBlock {
     param($cliPath, $outDir)
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
     & $cliPath record -o "$outDir\win-kb.json" --name kb --max-seconds 10 `
       >"$outDir\record-kb.out.log" 2>"$outDir\record-kb.err.log"
     $LASTEXITCODE
@@ -355,7 +357,7 @@ else {
   if ($kbRc -ne 0 -or -not (Test-Path "$out\win-kb.json")) {
     Add-Row "键盘/滚轮录制" "❌ FAIL exit=$kbRc"; Fail-Flag
     Write-Host "--- record-kb stderr 尾部 ---"
-    Get-Content "$out\record-kb.err.log" -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+    Get-Content "$out\record-kb.err.log" -Tail 20 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
   } else {
     $kj = Get-Content "$out\win-kb.json" -Raw | ConvertFrom-Json
     $types = @($kj.steps | Where-Object { $_.action.type -eq "typeText" } | ForEach-Object { $_.action.text }) -join ""

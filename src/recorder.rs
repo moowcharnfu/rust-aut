@@ -374,6 +374,18 @@ fn same_suppression_identity(left: &FocusIdentity, right: &FocusIdentity) -> boo
         && left.role_description == right.role_description
 }
 
+/// 录制产物最终会在当前平台回放；非法 RawKey 键码（如扫描码 0）在保存期
+/// 会被 Script::validate 拒绝并中止整场录制，此处产出处直接跳过该键并告警。
+fn is_valid_raw_key_code(key_code: u16) -> bool {
+    let valid = match std::env::consts::OS {
+        "macos" => key_code < 128,
+        "windows" => (1..=255).contains(&key_code),
+        "linux" => (8..=255).contains(&key_code),
+        _ => false,
+    };
+    valid
+}
+
 #[derive(Default)]
 struct ScriptBuilder {
     steps: Vec<Step>,
@@ -755,10 +767,15 @@ impl ScriptBuilder {
             return Ok(());
         }
         let shortcut = flags & (COMMAND | CONTROL | OPTION) != 0;
+        let key_code = raw_code.unwrap_or(key_code);
+        if !is_valid_raw_key_code(key_code) {
+            log::warn!("警告：RawKey 键码 {key_code} 超出当前平台合法范围，已跳过该按键");
+            return Ok(());
+        }
         if shortcut {
             self.push_action(
                 Action::RawKey {
-                    key_code: raw_code.unwrap_or(key_code),
+                    key_code,
                     modifiers,
                 },
                 at,
@@ -767,7 +784,7 @@ impl ScriptBuilder {
         }
         self.push_action(
             Action::RawKey {
-                key_code: raw_code.unwrap_or(key_code),
+                key_code,
                 modifiers,
             },
             at,
@@ -804,9 +821,7 @@ impl ScriptBuilder {
             // 与点击目标解析失败的容错口径一致：跳过该次按键、保留此前已录步骤，
             // 而不是中止整场录制丢弃全部成果。上层据此跳过该按键。
             self.flush_text()?;
-            log::warn!(
-                "警告：按键焦点采样不稳定，已跳过该次按键，保留此前录制的步骤。"
-            );
+            log::warn!("警告：按键焦点采样不稳定，已跳过该次按键，保留此前录制的步骤。");
             return Ok(None);
         };
         self.ensure_anchor(&identity, at)?;
@@ -1703,7 +1718,33 @@ mod tests {
     }
 
     #[test]
-    fn unstable_focus_rejects_incomplete_recording() {
+    fn invalid_raw_key_code_is_skipped_without_aborting() {
+        let mut builder = ScriptBuilder {
+            skip_secure_check: true,
+            ..ScriptBuilder::default()
+        };
+        let invalid = match std::env::consts::OS {
+            "windows" => 0,
+            "linux" => 1,
+            _ => 200,
+        };
+        for modifiers_flag in [0, CONTROL] {
+            let result = builder.accept(RawEvent {
+                at: Instant::now(),
+                kind: RawKind::Key {
+                    key_code: 0,
+                    raw_code: Some(invalid),
+                    flags: modifiers_flag,
+                    chars: Zeroizing::new(String::new()),
+                },
+            });
+            assert!(result.is_ok(), "非法 RawKey 键码应跳过而非报错：{result:?}");
+        }
+        assert!(builder.steps.is_empty(), "非法 RawKey 键码不应写入脚本");
+    }
+
+    #[test]
+    fn unstable_focus_skips_key_and_preserves_recording() {
         let at = Instant::now();
         let tracker = FocusTracker {
             history: Arc::new(Mutex::new(vec![
@@ -1727,17 +1768,17 @@ mod tests {
             own_pid: 1,
             ..ScriptBuilder::default()
         };
-        assert!(builder
+        let result = builder
             .accept(RawEvent {
                 at,
                 kind: RawKind::Key {
-                    key_code: 0,
+                    key_code: 38,
                     raw_code: None,
                     flags: 0,
                     chars: Zeroizing::new("x".to_owned()),
                 },
             })
-            .is_err());
+        assert!(result.is_ok(), "焦点不稳定应跳过该键而非中止录制");
         assert!(builder.steps.is_empty());
     }
 
@@ -2048,21 +2089,19 @@ mod tests {
         let result = builder.accept(RawEvent {
             at,
             kind: RawKind::Key {
-                key_code: 65,
+                // 避开 Linux X11 keycode 65（空格键会走 special_key 分支，
+                // 不经过 ensure_not_secure），各平台均走普通字符键路径。
+                key_code: 38,
                 raw_code: None,
                 flags: 0,
-                chars: Zeroizing::new("a".to_owned()),
+                chars: Zeroizing::new("a".to_string()),
             },
         });
         assert!(
             result.is_ok(),
             "焦点采样不稳定应跳过按键而非中止录制：{result:?}"
         );
-        assert_eq!(
-            builder.steps.len(),
-            0,
-            "被跳过的按键不应写入脚本"
-        );
+        assert!(builder.steps.is_empty(), "被跳过的按键不应写入脚本");
     }
 
     #[test]
