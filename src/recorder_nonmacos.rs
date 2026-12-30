@@ -491,11 +491,10 @@ const X11_ESCAPE_KEYCODE: u32 = 9;
 #[cfg(target_os = "linux")]
 fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
     use std::cell::RefCell;
-    use x11_dl::xlib::{
-        XCloseDisplay, XCreateIC, XKeyEvent, XOpenDisplay, XOpenIM, Xutf8LookupString,
-    };
+    use x11_dl::xlib::{XKeyEvent, Xlib};
 
     struct XicHandle {
+        xlib: Xlib,
         display: *mut x11_dl::xlib::Display,
         ic: x11_dl::xlib::XIC,
     }
@@ -504,8 +503,8 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
         fn drop(&mut self) {
             // 先销毁 XIC，再关闭 Display，与创建顺序相反；XIM 随 Display 关闭一并释放。
             unsafe {
-                x11_dl::xlib::XDestroyIC(self.ic);
-                x11_dl::xlib::XCloseDisplay(self.display);
+                (self.xlib.XDestroyIC)(self.ic);
+                (self.xlib.XCloseDisplay)(self.display);
             }
         }
     }
@@ -518,12 +517,16 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
     XIC_HANDLE.with(|handle| {
         let mut slot = handle.borrow_mut();
         if slot.is_none() {
-            let display = unsafe { XOpenDisplay(std::ptr::null()) };
+            let xlib = match Xlib::open() {
+                Ok(xlib) => xlib,
+                Err(_) => return,
+            };
+            let display = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
             if display.is_null() {
                 return;
             }
             let im = unsafe {
-                XOpenIM(
+                (xlib.XOpenIM)(
                     display,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -531,15 +534,15 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
                 )
             };
             if im.is_null() {
-                unsafe { XCloseDisplay(display) };
+                unsafe { (xlib.XCloseDisplay)(display) };
                 return;
             }
-            let ic = unsafe { XCreateIC(im) };
+            let ic = unsafe { (xlib.XCreateIC)(im) };
             if ic.is_null() {
-                unsafe { XCloseDisplay(display) };
+                unsafe { (xlib.XCloseDisplay)(display) };
                 return;
             }
-            slot.replace(XicHandle { display, ic });
+            slot.replace(XicHandle { xlib, display, ic });
         }
 
         let handle = slot.as_ref().expect("XIC 已在上方初始化");
@@ -566,7 +569,7 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
         let mut keysym: std::ffi::c_ulong = 0;
         let mut status: std::ffi::c_int = 0;
         let count = unsafe {
-            Xutf8LookupString(
+            (handle.xlib.Xutf8LookupString)(
                 ic,
                 &mut event,
                 buffer.as_mut_ptr(),

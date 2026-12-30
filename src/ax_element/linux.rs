@@ -96,17 +96,18 @@ thread_local! {
     static CONNECTION: RefCell<Option<AccessibilityConnection>> = const { RefCell::new(None) };
 }
 
-/// 坐标命中检测（`topmost_pid_at_point`）专用 X11 连接的线程级缓存。
-/// X11 连接非线程安全，thread_local 保证同线程复用、跨线程隔离；
-/// `RustConnection` 不实现 Clone，同线程内用 Rc 共享。命中检测在录制点击
-/// （每次 `target_at_until`）与回放定位（每次坐标回退/hit_test）高频触发，
-/// 复用连接避免反复与 X server 握手放大开销。
+// 坐标命中检测（`topmost_pid_at_point`）专用 X11 连接的线程级缓存。
+// X11 连接非线程安全，thread_local 保证同线程复用、跨线程隔离；
+// `RustConnection` 不实现 Clone，同线程内用 Rc 共享。命中检测在录制点击
+// （每次 `target_at_until`）与回放定位（每次坐标回退/hit_test）高频触发，
+// 复用连接避免反复与 X server 握手放大开销。
 thread_local! {
     static HIT_X11_CONNECTION: RefCell<Option<(Rc<x11rb::rust_connection::RustConnection>, usize)>> =
         const { RefCell::new(None) };
 }
 
-fn hit_x11_connection() -> std::result::Result<(Rc<x11rb::rust_connection::RustConnection>, usize), AXError> {
+fn hit_x11_connection(
+) -> std::result::Result<(Rc<x11rb::rust_connection::RustConnection>, usize), AXError> {
     let cached = HIT_X11_CONNECTION.with(|slot| {
         slot.borrow()
             .as_ref()
