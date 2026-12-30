@@ -9,6 +9,9 @@
 name: resolution-matrix
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -18,11 +21,22 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  # push 到 main 后延迟 2 分钟再跑矩阵，避免与提交动作/依赖缓存预热抢跑。
+  delay-2m:
+    name: 延迟 2 分钟触发
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Wait 2 minutes
+        shell: bash
+        run: sleep 2m
+
   linux:
     name: Linux X11（Xvfb 真实分辨率切换）
     # 固定 22.04 对齐 release.yml：24.04 已移除 libwebkit2gtk-4.0-dev，Tauri 1.x 无法编译
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    needs: delay-2m
     steps:
       - uses: actions/checkout@v4
 
@@ -278,6 +292,7 @@ jobs:
     name: Windows UIA（分辨率切换 + manifest 证据）
     runs-on: windows-latest
     timeout-minutes: 40
+    needs: delay-2m
     steps:
       - uses: actions/checkout@v4
 
@@ -301,6 +316,7 @@ jobs:
     name: macOS AX（TCC 尽力而为）
     runs-on: macos-latest
     timeout-minutes: 40
+    needs: delay-2m
     steps:
       - uses: actions/checkout@v4
 

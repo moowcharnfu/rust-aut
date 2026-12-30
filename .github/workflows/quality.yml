@@ -21,12 +21,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # push 到 main 后延迟 1 分钟再跑门禁，避免与提交动作/依赖缓存预热抢跑。
+  delay-1m:
+    name: 延迟 1 分钟触发
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Wait 1 minute
+        shell: bash
+        run: sleep 1m
+
   # 静态检查与单测：Linux 上跑 fmt / clippy（-D warnings）/ test。
   # clippy 与 test 需完整编译 tauri/webkit 传递链，复用 release.yml 的依赖清单。
   lint:
     name: fmt / clippy / test
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    needs: delay-1m
     steps:
       - uses: actions/checkout@v4
 
@@ -77,6 +88,7 @@ jobs:
     name: cargo check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    needs: delay-1m
     strategy:
       fail-fast: false
       matrix:
