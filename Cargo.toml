@@ -59,6 +59,7 @@ atspi = { version = "0.30", features = ["zbus"] }
 tauri = { package = "tauri", version = "=1.5.1", default-features = false, features = [ "objc-exception", "wry", "custom-protocol", "dialog"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 x11rb = { version = "0.13", features = ["randr", "xinerama", "xinput"] }
+x11-dl = "2.21"
 
 [profile.release]
 lto = "thin"

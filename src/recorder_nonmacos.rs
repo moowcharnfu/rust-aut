@@ -476,6 +476,118 @@ fn record_events(
 #[cfg(target_os = "linux")]
 const X11_ESCAPE_KEYCODE: u32 = 9;
 
+/// 按当前 XKB 布局把 X11 keycode 映射为字符。
+/// XInput2 只投递原始 keycode，无法直接得到按键字符；此处以 `Xutf8LookupString`
+/// 按当前键盘修饰状态向 X server 查询，返回与目标应用输入一致的 UTF-8 字符
+/// （含非 ASCII），使 Linux 录制产出与 macOS（CGEventKeyboardGetUnicodeString）/
+/// Windows（ToUnicode）语义对齐，避免非 ASCII 字符与 Ctrl+字符退化为 RawKey
+/// 后回放依赖目标机布局而失真。未走 `XLookupString` 是因为其按单字节返回，对
+/// 中文/日文等多字节字符会截断，故以 XIC 走 UTF-8 查询。`modifiers` 为 X11
+/// 修饰位掩码（ShiftMask=0x01、ControlMask=0x04）。返回空串表示无对应字符
+/// 或查询失败，此时上层按无字符（快捷键/原始键）处理。
+/// Display 与 XIC 属进程内 X server 资源且非线程安全，以 thread_local 缓存并成对
+/// 释放；任一步失败即重置，下次按键重建，避免持有坏句柄。libX11 与项目 x11rb
+/// 为两套独立连接，互不冲突：此处仅查字符，不参与事件投递。
+#[cfg(target_os = "linux")]
+fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
+    use std::cell::RefCell;
+    use x11_dl::xlib::{
+        XCloseDisplay, XCreateIC, XKeyEvent, XOpenDisplay, XOpenIM, Xutf8LookupString,
+    };
+
+    struct XicHandle {
+        display: *mut x11_dl::xlib::Display,
+        ic: x11_dl::xlib::XIC,
+    }
+
+    impl Drop for XicHandle {
+        fn drop(&mut self) {
+            // 先销毁 XIC，再关闭 Display，与创建顺序相反；XIM 随 Display 关闭一并释放。
+            unsafe {
+                x11_dl::xlib::XDestroyIC(self.ic);
+                x11_dl::xlib::XCloseDisplay(self.display);
+            }
+        }
+    }
+
+    thread_local! {
+        static XIC_HANDLE: RefCell<Option<XicHandle>> = const { RefCell::new(None) };
+    }
+
+    let mut result = String::new();
+    XIC_HANDLE.with(|handle| {
+        let mut slot = handle.borrow_mut();
+        if slot.is_none() {
+            let display = unsafe { XOpenDisplay(std::ptr::null()) };
+            if display.is_null() {
+                return;
+            }
+            let im = unsafe {
+                XOpenIM(
+                    display,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if im.is_null() {
+                unsafe { XCloseDisplay(display) };
+                return;
+            }
+            let ic = unsafe { XCreateIC(im) };
+            if ic.is_null() {
+                unsafe { XCloseDisplay(display) };
+                return;
+            }
+            slot.replace(XicHandle { display, ic });
+        }
+
+        let handle = slot.as_ref().expect("XIC 已在上方初始化");
+        let display = handle.display;
+        let ic = handle.ic;
+        let mut event = XKeyEvent {
+            type_: 0,
+            serial: 0,
+            send_event: 0,
+            display,
+            window: 0,
+            root: 0,
+            subwindow: 0,
+            time: 0,
+            x: 0,
+            y: 0,
+            x_root: 0,
+            y_root: 0,
+            state: modifiers,
+            keycode: keycode as u32,
+            same_screen: 1,
+        };
+        let mut buffer = [0_i8; 64];
+        let mut keysym: std::ffi::c_ulong = 0;
+        let mut status: std::ffi::c_int = 0;
+        let count = unsafe {
+            Xutf8LookupString(
+                ic,
+                &mut event,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                &mut keysym,
+                &mut status,
+            )
+        };
+        if count <= 0 {
+            return;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, count as usize) };
+        result = String::from_utf8_lossy(bytes)
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+    });
+    result
+}
+
 #[cfg(target_os = "linux")]
 fn record_events(
     sender: &SyncSender<RawEvent>,
@@ -529,6 +641,16 @@ fn record_events(
                 if is_linux_modifier(event.detail as u16) {
                     continue;
                 }
+                // Xutf8LookupString 需要 X11 修饰位掩码（ShiftMask=0x01、ControlMask=0x04），
+                // 由 recorder 的 SHIFT/CONTROL 位标志映射而来。
+                let mut modifiers = 0_u32;
+                if flags & SHIFT != 0 {
+                    modifiers |= x11_dl::xlib::ShiftMask as u32;
+                }
+                if flags & CONTROL != 0 {
+                    modifiers |= x11_dl::xlib::ControlMask as u32;
+                }
+                let chars = lookup_key_char(event.detail, modifiers);
                 send_event(
                     sender,
                     dropped,
@@ -539,7 +661,7 @@ fn record_events(
                             key_code: event.detail as u16,
                             raw_code: Some(event.detail as u16),
                             flags,
-                            chars: Zeroizing::new(String::new()),
+                            chars: Zeroizing::new(chars),
                         },
                     },
                 );

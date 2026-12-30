@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -93,6 +94,40 @@ const REGISTRY_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 
 thread_local! {
     static CONNECTION: RefCell<Option<AccessibilityConnection>> = const { RefCell::new(None) };
+}
+
+/// 坐标命中检测（`topmost_pid_at_point`）专用 X11 连接的线程级缓存。
+/// X11 连接非线程安全，thread_local 保证同线程复用、跨线程隔离；
+/// `RustConnection` 不实现 Clone，同线程内用 Rc 共享。命中检测在录制点击
+/// （每次 `target_at_until`）与回放定位（每次坐标回退/hit_test）高频触发，
+/// 复用连接避免反复与 X server 握手放大开销。
+thread_local! {
+    static HIT_X11_CONNECTION: RefCell<Option<(Rc<x11rb::rust_connection::RustConnection>, usize)>> =
+        const { RefCell::new(None) };
+}
+
+fn hit_x11_connection() -> std::result::Result<(Rc<x11rb::rust_connection::RustConnection>, usize), AXError> {
+    let cached = HIT_X11_CONNECTION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(connection, screen_index)| (Rc::clone(connection), *screen_index))
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let (connection, screen_index) =
+        x11rb::connect(None).map_err(|error| AXError::Failed(error.to_string()))?;
+    let connection = Rc::new(connection);
+    HIT_X11_CONNECTION.with(|slot| {
+        *slot.borrow_mut() = Some((Rc::clone(&connection), screen_index));
+    });
+    Ok((connection, screen_index))
+}
+
+fn reset_hit_x11_connection() {
+    HIT_X11_CONNECTION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 fn runtime() -> &'static Runtime {
@@ -411,85 +446,91 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
     use crate::app::property_pid;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
-    let (connection, screen_index) =
-        x11rb::connect(None).map_err(|error| AXError::Failed(error.to_string()))?;
-    let screen = &connection.setup().roots[screen_index];
-    let atom = connection
-        .intern_atom(false, b"_NET_CLIENT_LIST_STACKING")
-        .map_err(|error| AXError::Failed(error.to_string()))?
-        .reply()
-        .map_err(|error| AXError::Failed(error.to_string()))?
-        .atom;
-    let reply = connection
-        .get_property(
-            false,
-            screen.root,
-            atom,
-            x11rb::protocol::xproto::Atom::from(33_u32),
-            0,
-            4096,
-        )
-        .map_err(|error| AXError::Failed(error.to_string()))?
-        .reply()
-        .map_err(|error| AXError::Failed(error.to_string()))?;
-    for bytes in reply.value.as_chunks::<4>().0.iter().rev() {
-        let window = x11rb::protocol::xproto::Window::from(u32::from_le_bytes(*bytes));
-        let attributes = connection
-            .get_window_attributes(window)
+    let result = (|| -> Result<Option<i32>, AXError> {
+        let (connection, screen_index) = hit_x11_connection()?;
+        let screen = &connection.setup().roots[screen_index];
+        let atom = connection
+            .intern_atom(false, b"_NET_CLIENT_LIST_STACKING")
+            .map_err(|error| AXError::Failed(error.to_string()))?
+            .reply()
+            .map_err(|error| AXError::Failed(error.to_string()))?
+            .atom;
+        let reply = connection
+            .get_property(
+                false,
+                screen.root,
+                atom,
+                x11rb::protocol::xproto::Atom::from(33_u32),
+                0,
+                4096,
+            )
             .map_err(|error| AXError::Failed(error.to_string()))?
             .reply()
             .map_err(|error| AXError::Failed(error.to_string()))?;
-        if attributes.map_state != x11rb::protocol::xproto::MapState::VIEWABLE {
-            continue;
-        }
-        // 跳过 InputOnly 覆盖层与 override-redirect 弹出层：它们不对应独立业务应用窗口。
-        if attributes.class == x11rb::protocol::xproto::WindowClass::INPUT_ONLY
-            || attributes.override_redirect
-        {
-            continue;
-        }
-        let geometry = connection
-            .get_geometry(window)
-            .map_err(|error| AXError::Failed(error.to_string()))?
-            .reply()
-            .map_err(|error| AXError::Failed(error.to_string()))?;
-        let translated = connection
-            .translate_coordinates(window, screen.root, 0, 0)
-            .map_err(|error| AXError::Failed(error.to_string()))?
-            .reply()
-            .map_err(|error| AXError::Failed(error.to_string()))?;
-        let left = f64::from(translated.dst_x);
-        let top = f64::from(translated.dst_y);
-        if x >= left
-            && y >= top
-            && x < left + f64::from(geometry.width)
-            && y < top + f64::from(geometry.height)
-        {
-            let pid_atom = connection
-                .intern_atom(false, b"_NET_WM_PID")
+        for bytes in reply.value.as_chunks::<4>().0.iter().rev() {
+            let window = x11rb::protocol::xproto::Window::from(u32::from_le_bytes(*bytes));
+            let attributes = connection
+                .get_window_attributes(window)
                 .map_err(|error| AXError::Failed(error.to_string()))?
                 .reply()
+                .map_err(|error| AXError::Failed(error.to_string()))?;
+            if attributes.map_state != x11rb::protocol::xproto::MapState::VIEWABLE {
+                continue;
+            }
+            // 跳过 InputOnly 覆盖层与 override-redirect 弹出层：它们不对应独立业务应用窗口。
+            if attributes.class == x11rb::protocol::xproto::WindowClass::INPUT_ONLY
+                || attributes.override_redirect
+            {
+                continue;
+            }
+            let geometry = connection
+                .get_geometry(window)
                 .map_err(|error| AXError::Failed(error.to_string()))?
-                .atom;
-            // 顶层命中窗口无 _NET_WM_PID（如桌面组件/壁纸窗）时继续向下层窗口查找，
-            // 不立即返回 Ok(None) 放弃整个命中检测。
-            if let Ok(pid_cookie) = connection.get_property(
-                false,
-                window,
-                pid_atom,
-                x11rb::protocol::xproto::Atom::from(6_u32),
-                0,
-                1,
-            ) {
-                if let Ok(pid_reply) = pid_cookie.reply() {
-                    if let Some(pid) = property_pid(&pid_reply) {
-                        return Ok(Some(pid));
+                .reply()
+                .map_err(|error| AXError::Failed(error.to_string()))?;
+            let translated = connection
+                .translate_coordinates(window, screen.root, 0, 0)
+                .map_err(|error| AXError::Failed(error.to_string()))?
+                .reply()
+                .map_err(|error| AXError::Failed(error.to_string()))?;
+            let left = f64::from(translated.dst_x);
+            let top = f64::from(translated.dst_y);
+            if x >= left
+                && y >= top
+                && x < left + f64::from(geometry.width)
+                && y < top + f64::from(geometry.height)
+            {
+                let pid_atom = connection
+                    .intern_atom(false, b"_NET_WM_PID")
+                    .map_err(|error| AXError::Failed(error.to_string()))?
+                    .reply()
+                    .map_err(|error| AXError::Failed(error.to_string()))?
+                    .atom;
+                // 顶层命中窗口无 _NET_WM_PID（如桌面组件/壁纸窗）时继续向下层窗口查找，
+                // 不立即返回 Ok(None) 放弃整个命中检测。
+                if let Ok(pid_cookie) = connection.get_property(
+                    false,
+                    window,
+                    pid_atom,
+                    x11rb::protocol::xproto::Atom::from(6_u32),
+                    0,
+                    1,
+                ) {
+                    if let Ok(pid_reply) = pid_cookie.reply() {
+                        if let Some(pid) = property_pid(&pid_reply) {
+                            return Ok(Some(pid));
+                        }
                     }
                 }
             }
         }
+        Ok(None)
+    })();
+    if result.is_err() {
+        // 连接出错（如 X server 重启）后重置缓存，下次调用重建。
+        reset_hit_x11_connection();
     }
-    Ok(None)
+    result
 }
 
 impl AXElement {
