@@ -377,13 +377,12 @@ fn same_suppression_identity(left: &FocusIdentity, right: &FocusIdentity) -> boo
 /// 录制产物最终会在当前平台回放；非法 RawKey 键码（如扫描码 0）在保存期
 /// 会被 Script::validate 拒绝并中止整场录制，此处产出处直接跳过该键并告警。
 fn is_valid_raw_key_code(key_code: u16) -> bool {
-    let valid = match std::env::consts::OS {
+    match std::env::consts::OS {
         "macos" => key_code < 128,
         "windows" => (1..=255).contains(&key_code),
         "linux" => (8..=255).contains(&key_code),
         _ => false,
-    };
-    valid
+    }
 }
 
 #[derive(Default)]
@@ -1768,16 +1767,15 @@ mod tests {
             own_pid: 1,
             ..ScriptBuilder::default()
         };
-        let result = builder
-            .accept(RawEvent {
-                at,
-                kind: RawKind::Key {
-                    key_code: 38,
-                    raw_code: None,
-                    flags: 0,
-                    chars: Zeroizing::new("x".to_owned()),
-                },
-            })
+        let result = builder.accept(RawEvent {
+            at,
+            kind: RawKind::Key {
+                key_code: 38,
+                raw_code: None,
+                flags: 0,
+                chars: Zeroizing::new("x".to_owned()),
+            },
+        });
         assert!(result.is_ok(), "焦点不稳定应跳过该键而非中止录制");
         assert!(builder.steps.is_empty());
     }
