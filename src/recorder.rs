@@ -1287,7 +1287,7 @@ pub fn record_with_stop(
     CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
     // 回调与 RunLoop 同线程，在 add_source 前写入端口供回调重启用，
     // 清理时清空，避免端口失效后仍被回调读取。
-    let tap_port = unsafe { tap.mach_port().as_CFTypeRef() as *mut c_void };
+    let tap_port = tap.mach_port().as_CFTypeRef() as *mut c_void;
     TAP_PORT.with(|slot| slot.set(tap_port));
     tap.enable();
 

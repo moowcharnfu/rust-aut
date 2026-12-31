@@ -332,6 +332,13 @@ jobs:
           csrutil status || true
           sw_vers
 
+      - name: Verify Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+
       - name: 权限诊断（决定后续是否可跑）
         id: doctor
         run: |

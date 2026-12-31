@@ -119,7 +119,7 @@ impl AppleScriptProvider {
         let quoted =
             serde_json::to_string(&self.app_name).unwrap_or_else(|_| "\"Safari\"".to_string());
         let precheck_script = format!("tell application {quoted} to get name");
-        let mut precheck = Command::new("osascript")
+        let precheck = Command::new("osascript")
             .args(["-e", &precheck_script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
