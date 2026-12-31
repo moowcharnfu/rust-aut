@@ -506,18 +506,21 @@ fn execute_step(
             let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
             let x = round_coordinate(raw_x)?;
             let y = round_coordinate(raw_y)?;
-            verify_fallback_point(
-                &located.target,
-                located.pid,
-                f64::from(x),
-                f64::from(y),
-                stop,
-                deadline,
-            )?;
+            let located_element = located.element.as_ref();
+            if let Some(found) = located_element {
+                verify_target_element(&located.target, found, stop, deadline)?;
+            } else {
+                verify_fallback_point(
+                    &located.target,
+                    located.pid,
+                    f64::from(x),
+                    f64::from(y),
+                    stop,
+                    deadline,
+                )?;
+            }
             let button = input_button(*button);
-            let score = located
-                .element
-                .as_ref()
+            let score = located_element
                 .map(|found| format!("{:.1}", found.score))
                 .unwrap_or_else(|| "坐标回退".to_owned());
             with_modifiers(
@@ -527,7 +530,15 @@ fn execute_step(
                     check_replay_progress(stop, deadline)?;
                     input.warp_cursor(x, y)?;
                     sleep_with_deadline(scaled_delay(50, options.speed), stop, deadline)?;
-                    verify_cursor_and_target(x, y, &located.target, located.pid, stop, deadline)?;
+                    verify_cursor_and_target(
+                        x,
+                        y,
+                        &located.target,
+                        located.pid,
+                        located_element,
+                        stop,
+                        deadline,
+                    )?;
                     for count in 0..*click_count {
                         check_replay_progress(stop, deadline)?;
                         input
@@ -830,18 +841,30 @@ fn focus_target(
     let [raw_x, raw_y] = located.point.context("运行时密码字段没有可用几何坐标")?;
     let x = round_coordinate(raw_x)?;
     let y = round_coordinate(raw_y)?;
-    verify_fallback_point(
-        &located.target,
-        located.pid,
-        f64::from(x),
-        f64::from(y),
-        stop,
-        deadline,
-    )?;
+    let located_element = located.element.as_ref();
+    match located_element {
+        Some(found) => verify_target_element(&located.target, found, stop, deadline)?,
+        None => verify_fallback_point(
+            &located.target,
+            located.pid,
+            f64::from(x),
+            f64::from(y),
+            stop,
+            deadline,
+        )?,
+    }
     check_replay_progress(stop, deadline)?;
     enigo.warp_cursor(x, y)?;
     sleep_with_deadline(scaled_delay(50, options.speed), stop, deadline)?;
-    verify_cursor_and_target(x, y, &located.target, located.pid, stop, deadline)?;
+    verify_cursor_and_target(
+        x,
+        y,
+        &located.target,
+        located.pid,
+        located_element,
+        stop,
+        deadline,
+    )?;
     enigo
         .button(Button::Left, Direction::Press)
         .map_err(|error| anyhow!("密码字段点击失败: {error}"))?;
@@ -881,8 +904,7 @@ fn secret_target_matches(
     focus_point: [f64; 2],
     geo: &ax::GeoReference,
 ) -> bool {
-    let secure_identity_target = ax::secure_identity_target(target);
-    if !ax::target_matches(&secure_identity_target, info, geo) {
+    if !ax::target_matches(target, info, geo) {
         return false;
     }
     match (info.point, info.size) {
@@ -1050,7 +1072,17 @@ fn dry_run_step(
             let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
             let x = round_coordinate(raw_x)?;
             let y = round_coordinate(raw_y)?;
-            verify_press_point(located.pid, x, y, stop, deadline)?;
+            match located.element.as_ref() {
+                Some(found) => verify_target_element(&located.target, found, stop, deadline)?,
+                None => verify_fallback_point(
+                    &located.target,
+                    located.pid,
+                    f64::from(x),
+                    f64::from(y),
+                    stop,
+                    deadline,
+                )?,
+            }
             Ok(format!("dry-run 定位 ({x}, {y})"))
         }
         Action::TypeText { text } => Ok(format!("dry-run 输入 {} 个字符", text.chars().count())),
@@ -1062,17 +1094,25 @@ fn dry_run_step(
             let [raw_x, raw_y] = located.point.context("运行时密码字段没有可用几何坐标")?;
             let x = round_coordinate(raw_x)?;
             let y = round_coordinate(raw_y)?;
-            verify_fallback_point(
-                &located.target,
-                located.pid,
-                f64::from(x),
-                f64::from(y),
-                stop,
-                deadline,
-            )?;
-            let element = ax::hit_test(f64::from(x), f64::from(y))?
-                .context("运行时密码字段坐标没有 AX 元素")?;
-            if !is_secure_element(&element)? {
+            let located_element = located.element.as_ref();
+            if let Some(found) = located_element {
+                verify_target_element(&located.target, found, stop, deadline)?;
+            } else {
+                verify_fallback_point(
+                    &located.target,
+                    located.pid,
+                    f64::from(x),
+                    f64::from(y),
+                    stop,
+                    deadline,
+                )?;
+            }
+            let hit_element = match located_element {
+                Some(found) => &found.element,
+                None => ax::hit_test(f64::from(x), f64::from(y))?
+                    .context("运行时密码字段坐标没有 AX 元素")?,
+            };
+            if !is_secure_element(hit_element)? {
                 bail!("dry-run 运行时密码目标不是安全字段，拒绝通过");
             }
             Ok(format!("dry-run 定位运行时密码字段 {key} ({x}, {y})"))
@@ -1329,6 +1369,7 @@ fn verify_cursor_and_target(
     y: i32,
     target: &Target,
     pid: i32,
+    located_element: Option<&ax::Match>,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<()> {
@@ -1337,14 +1378,38 @@ fn verify_cursor_and_target(
     if actual_x != x || actual_y != y {
         bail!("光标未移动到预期坐标，拒绝点击");
     }
-    verify_fallback_point(
-        target,
-        pid,
-        f64::from(actual_x),
-        f64::from(actual_y),
-        stop,
-        deadline,
-    )
+    if let Some(found) = located_element {
+        verify_target_element(target, found, stop, deadline)
+    } else {
+        verify_fallback_point(
+            target,
+            pid,
+            f64::from(actual_x),
+            f64::from(actual_y),
+            stop,
+            deadline,
+        )
+    }
+}
+
+fn verify_target_element(
+    target: &Target,
+    found: &ax::Match,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    check_replay_progress(stop, deadline)?;
+    let info = ax::element_info_until(&found.element, Some(deadline))?;
+    check_replay_progress(stop, deadline)?;
+    let pid = found.element.pid().context("读取定位元素 PID 失败")?;
+    let geo = match ax::from_pid(pid) {
+        Ok(application) => ax::geo_reference(&application, target, Some(deadline)),
+        Err(_) => ax::GeoReference::default(),
+    };
+    if !ax::target_matches(target, &info, &geo) {
+        bail!("定位到的元素未通过完整 Target 硬过滤，拒绝点击");
+    }
+    Ok(())
 }
 
 fn locate_for_click(
