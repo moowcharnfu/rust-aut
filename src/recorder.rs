@@ -343,10 +343,13 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .identifier
             .as_ref()
             .is_none_or(|expected| identity.identifier.as_ref() == Some(expected))
-        && target
-            .dom_identifier
-            .as_ref()
-            .is_none_or(|expected| identity.dom_identifier.as_ref() == Some(expected))
+        && target.dom_identifier.as_ref().is_none_or(|expected| {
+            identity
+                .dom_identifier
+                .as_ref()
+                .is_none_or(|actual| actual == expected)
+                || (secure_dual_representation && identity.dom_identifier.is_none())
+        })
         && target
             .title
             .as_ref()

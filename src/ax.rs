@@ -1210,7 +1210,8 @@ pub fn target_matches(target: &Target, info: &ElementInfo, geo: &GeoReference) -
     let score = score(target, info, geo);
     score.is_finite()
         && score >= 1.0
-        && (info.role == "AXSecureTextField"
+        && (target.role != "AXSecureTextField"
+            || info.role == "AXSecureTextField"
             || is_secure_field(SecureFieldValues::new(
                 &info.role,
                 info.subrole.as_deref().unwrap_or_default(),
@@ -1901,6 +1902,19 @@ mod tests {
         assert!(score(&fallback, &info, &neutral_geo()) >= 1.0);
         info.role_description = Some("secure text field".to_owned());
         assert!(score(&target, &info, &neutral_geo()) >= 1.0);
+    }
+
+    #[test]
+    fn ordinary_targets_do_not_require_secure_semantics() {
+        let target = Target {
+            role: "AXTextField".to_string(),
+            ..Target::default()
+        };
+        let info = ElementInfo {
+            role: "AXTextField".to_string(),
+            ..empty_info()
+        };
+        assert!(target_matches(&target, &info, &neutral_geo()));
     }
 
     #[test]
