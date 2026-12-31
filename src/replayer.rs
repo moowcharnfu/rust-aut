@@ -472,9 +472,6 @@ fn execute_step(
                     check_replay_progress(stop, deadline)?;
                     if supports_press {
                         check_replay_progress(stop, deadline)?;
-                        let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
-                        let x = round_coordinate(raw_x)?;
-                        let y = round_coordinate(raw_y)?;
                         element
                             .element
                             .perform_action("AXPress")
