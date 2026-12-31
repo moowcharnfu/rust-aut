@@ -332,10 +332,13 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
                 && identity.subrole.as_deref() == Some("AXSecureTextField");
             identity.role == target.role || secure_dual_representation
         }
-        && target
-            .subrole
-            .as_ref()
-            .is_none_or(|expected| identity.subrole.as_ref() == Some(expected))
+        && match (target.role.as_str(), target.subrole.as_deref()) {
+            ("AXSecureTextField", Some("AXSecureTextField")) => {
+                identity.subrole.as_deref() == Some("AXSecureTextField")
+            }
+            (_, Some(expected)) => identity.subrole.as_ref() == Some(&expected.to_string()),
+            (_, None) => true,
+        }
         && target
             .identifier
             .as_ref()
