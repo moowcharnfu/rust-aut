@@ -1100,9 +1100,9 @@ fn dry_run_step(
                     deadline,
                 )?;
             }
-            if !located_element.is_some_and(|found| {
-                is_secure_element(&found.element).unwrap_or(false)
-            }) {
+            if !located_element
+                .is_some_and(|found| is_secure_element(&found.element).unwrap_or(false))
+            {
                 let element = ax::hit_test(f64::from(x), f64::from(y))?
                     .context("运行时密码字段坐标没有 AX 元素")?;
                 if !is_secure_element(&element)? {
