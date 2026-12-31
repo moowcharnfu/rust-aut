@@ -324,7 +324,7 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .placeholder
             .as_ref()
             .is_some_and(|value| !value.is_empty());
-    has_identity
+    (has_identity || target.point.is_some())
         && identity.pid == expected_pid
         && identity.role == target.role
         && target
@@ -738,8 +738,9 @@ impl ScriptBuilder {
             return Ok(());
         }
         if secure {
+            self.flush_text()?;
             if !self.has_secret_placeholder && !self.missing_secret_placeholder {
-                bail!("检测到安全焦点但没有密码占位，拒绝保存不完整脚本");
+                self.push_focused_secret_placeholder(at)?;
             }
             return Ok(());
         }
@@ -858,6 +859,46 @@ impl ScriptBuilder {
             self.warned_secure = true;
         }
         Ok(())
+    }
+
+    fn push_focused_secret_placeholder(&mut self, at: Instant) -> Result<()> {
+        let (pid, info, secure) =
+            ax::focused_element_info()?.context("无法读取当前安全输入焦点，拒绝漏记密码")?;
+        if !secure {
+            bail!("焦点安全状态已变化，拒绝生成不准确的密码占位");
+        }
+        let app_name = app_name_for_pid(pid).context("无法确定安全输入焦点所属应用")?;
+        let point = match (info.point, info.size) {
+            (Some([x, y]), Some([width, height])) if width > 0.0 && height > 0.0 => {
+                Some([x + width / 2.0, y + height / 2.0])
+            }
+            (point, _) => point,
+        };
+        let target = Target {
+            app: Some(AppRef {
+                name: app_name,
+                pid: Some(pid),
+                process_start: crate::app::process_start(pid),
+                bundle_id: crate::app::bundle_id(pid),
+            }),
+            role: info.role,
+            subrole: info.subrole,
+            role_description: info.role_description,
+            title: info.title,
+            identifier: info.identifier,
+            description: info.description,
+            placeholder: info.placeholder,
+            dom_identifier: info.dom_identifier,
+            help: info.help,
+            window_title: info.window_title,
+            path: info.path,
+            point,
+            window_frame: None,
+        };
+        if target.identifier.is_none() && target.dom_identifier.is_none() && target.point.is_none() {
+            bail!("安全输入焦点没有可用于回放的定位锚点，拒绝生成不完整密码占位");
+        }
+        self.push_secret_placeholder(target, at)
     }
 
     fn ensure_launch(&mut self, app: &AppRef, at: Instant) -> Result<()> {
@@ -1792,6 +1833,34 @@ mod tests {
             MouseButton::Left,
             &[Modifier::Command],
         ));
+    }
+
+    #[test]
+    fn focus_match_accepts_coordinate_only_secure_target() {
+        let target = Target {
+            app: Some(AppRef {
+                name: "Browser".to_owned(),
+                pid: Some(42),
+                process_start: None,
+                bundle_id: None,
+            }),
+            role: "AXSecureTextField".to_owned(),
+            point: Some([100.0, 200.0]),
+            ..Target::default()
+        };
+        let identity = FocusIdentity {
+            pid: 42,
+            role: "AXSecureTextField".to_owned(),
+            subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        assert!(focus_matches_target(&identity, &target));
     }
 
     #[test]
