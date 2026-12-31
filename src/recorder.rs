@@ -326,12 +326,7 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .is_some_and(|value| !value.is_empty());
     (has_identity || target.point.is_some())
         && identity.pid == expected_pid
-        && {
-            let secure_dual_representation = target.role == "AXSecureTextField"
-                && identity.role == "AXTextField"
-                && identity.subrole.as_deref() == Some("AXSecureTextField");
-            identity.role == target.role || secure_dual_representation
-        }
+        && (secure_dual_representation(identity, target) || identity.role == target.role)
         && match (target.role.as_str(), target.subrole.as_deref()) {
             ("AXSecureTextField", Some("AXSecureTextField")) => {
                 identity.subrole.as_deref() == Some("AXSecureTextField")
@@ -348,7 +343,8 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
                 .dom_identifier
                 .as_ref()
                 .is_none_or(|actual| actual == expected)
-                || (secure_dual_representation && identity.dom_identifier.is_none())
+                || (secure_dual_representation(identity, target)
+                    && identity.dom_identifier.is_none())
         })
         && target
             .title
@@ -366,6 +362,12 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .role_description
             .as_ref()
             .is_none_or(|expected| identity.role_description.as_ref() == Some(expected))
+}
+
+fn secure_dual_representation(identity: &FocusIdentity, target: &Target) -> bool {
+    target.role == "AXSecureTextField"
+        && identity.role == "AXTextField"
+        && identity.subrole.as_deref() == Some("AXSecureTextField")
 }
 
 fn same_focus_identity(left: &FocusIdentity, right: &FocusIdentity) -> bool {
