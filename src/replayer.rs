@@ -475,13 +475,6 @@ fn execute_step(
                         let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
                         let x = round_coordinate(raw_x)?;
                         let y = round_coordinate(raw_y)?;
-                        // AXPress 是后台 API，不产生真实光标位移，无需坐标回退
-                        // 级的完整硬过滤：按钮中心常被 AXStaticText/AXImage 子节点
-                        // 覆盖，对 hit_test 命中的子元素跑完整 target_matches 会
-                        // 连 AXPress 一起拒绝。只校验 PID + 命中点归属，元素身份
-                        // 由上游 locate 的完整评分保证；坐标点击路径仍走
-                        // verify_fallback_point 全量校验。
-                        verify_press_point(located.pid, x, y, stop, deadline)?;
                         element
                             .element
                             .perform_action("AXPress")
@@ -1107,13 +1100,14 @@ fn dry_run_step(
                     deadline,
                 )?;
             }
-            let hit_element = match located_element {
-                Some(found) => &found.element,
-                None => ax::hit_test(f64::from(x), f64::from(y))?
-                    .context("运行时密码字段坐标没有 AX 元素")?,
-            };
-            if !is_secure_element(hit_element)? {
-                bail!("dry-run 运行时密码目标不是安全字段，拒绝通过");
+            if !located_element.is_some_and(|found| {
+                is_secure_element(&found.element).unwrap_or(false)
+            }) {
+                let element = ax::hit_test(f64::from(x), f64::from(y))?
+                    .context("运行时密码字段坐标没有 AX 元素")?;
+                if !is_secure_element(&element)? {
+                    bail!("dry-run 运行时密码目标不是安全字段，拒绝通过");
+                }
             }
             Ok(format!("dry-run 定位运行时密码字段 {key} ({x}, {y})"))
         }
@@ -1323,24 +1317,6 @@ fn target_geo(target: &Target, pid: i32, deadline: Instant) -> ax::GeoReference 
         Ok(application) => ax::geo_reference(&application, target, Some(deadline)),
         Err(_) => ax::GeoReference::default(),
     }
-}
-
-/// AXPress 前的轻量校验：命中点必须落在目标应用内（PID 一致）且存在 AX 元素。
-/// 完整 Target 硬过滤由 locate 评分承担；这里只拦截"坐标已漂移到别的应用"。
-fn verify_press_point(
-    pid: i32,
-    x: i32,
-    y: i32,
-    stop: &AtomicBool,
-    deadline: Instant,
-) -> Result<()> {
-    check_replay_progress(stop, deadline)?;
-    let element = ax::hit_test(f64::from(x), f64::from(y))?
-        .context("AXPress 命中点没有 AX 元素，拒绝点击")?;
-    if element.pid().context("读取 AXPress 命中点 PID 失败")? != pid {
-        bail!("AXPress 命中点属于其他应用，拒绝点击");
-    }
-    Ok(())
 }
 
 fn verify_fallback_point(
