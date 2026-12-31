@@ -895,7 +895,10 @@ impl ScriptBuilder {
             point,
             window_frame: None,
         };
-        if target.identifier.is_none() && target.dom_identifier.is_none() && target.point.is_none() {
+        if target.identifier.is_none()
+            && target.dom_identifier.is_none()
+            && target.point.is_none()
+        {
             bail!("安全输入焦点没有可用于回放的定位锚点，拒绝生成不完整密码占位");
         }
         self.push_secret_placeholder(target, at)
