@@ -1123,8 +1123,12 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
             return f64::NEG_INFINITY;
         }
     }
-    if let Some(expected) = effective_subrole(target) {
-        if info.subrole.as_deref() != Some(expected) {
+    let effective_subrole = effective_subrole(target);
+    if let Some(expected) = effective_subrole {
+        let secure_dual_representation = target.role == "AXSecureTextField"
+            && info.role == "AXTextField"
+            && info.subrole.as_deref() == Some("AXSecureTextField");
+        if info.subrole.as_deref() != Some(expected) && !secure_dual_representation {
             return f64::NEG_INFINITY;
         }
     }
@@ -1172,7 +1176,7 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     if target.window_title.is_some() {
         score += 2.0;
     }
-    if effective_subrole(target).is_some() {
+    if effective_subrole.is_some() {
         score += 1.0;
     }
     if target.description.is_some() {

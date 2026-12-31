@@ -25,10 +25,14 @@ for binary in rust-aut-cli rust-aut; do
     | grep -Eq 'minos 11\.0|version 11\.0'
 done
 
-tar -czf dist/rust-aut-universal-dev.tar.gz -C dist rust-aut-cli rust-aut
+app_version="$(cargo metadata --no-deps --format-version 1 |
+  jq -r '.packages[] | select(.name == "rust-aut") | .version')"
+test -n "$app_version"
+universal_archive="dist/rust-aut-universal-${app_version}.tar.gz"
+tar -czf "$universal_archive" -C dist rust-aut-cli rust-aut
 (
   cd dist
-  shasum -a 256 rust-aut-universal-dev.tar.gz > SHA256SUMS
+  shasum -a 256 "$(basename "$universal_archive")" > SHA256SUMS
 )
 
 echo "Universal preflight passed"

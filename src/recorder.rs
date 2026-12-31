@@ -328,10 +328,13 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
         && identity.pid == expected_pid
         && (identity.role == target.role
             || (target.role == "AXSecureTextField" && identity.role == "AXTextField"))
-        && target
+        && (target
             .subrole
             .as_ref()
             .is_none_or(|expected| identity.subrole.as_ref() == Some(expected))
+            || (target.role == "AXSecureTextField"
+                && identity.role == "AXTextField"
+                && identity.subrole.as_deref() == Some("AXSecureTextField")))
         && target
             .identifier
             .as_ref()

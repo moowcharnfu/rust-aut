@@ -193,7 +193,7 @@ rustup target add x86_64-apple-darwin aarch64-apple-darwin
 ./scripts/build-universal.sh
 ```
 
-产物为 `dist/rust-aut-cli`（CLI）和 `dist/rust-aut`（桌面应用）。Intel 切片以 10.15 为部署目标，Apple Silicon 切片以 11.0 为部署目标，随后通过 `lipo` 合并并进行 ad-hoc 签名；正式分发必须使用 Developer ID 签名并公证。
+产物为 `dist/rust-aut-cli`（CLI）、`dist/rust-aut`（桌面应用）和 `dist/rust-aut-universal-<版本>.tar.gz`。Intel 切片以 10.15 为部署目标，Apple Silicon 切片以 11.0 为部署目标，随后通过 `lipo` 合并并进行 ad-hoc 签名；正式分发必须使用 Developer ID 签名并公证。
 
 ## 验证
 

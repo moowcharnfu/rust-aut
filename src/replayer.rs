@@ -1049,14 +1049,7 @@ fn dry_run_step(
             let [raw_x, raw_y] = located.point.context("匹配元素没有可用几何坐标")?;
             let x = round_coordinate(raw_x)?;
             let y = round_coordinate(raw_y)?;
-            verify_fallback_point(
-                &located.target,
-                located.pid,
-                f64::from(x),
-                f64::from(y),
-                stop,
-                deadline,
-            )?;
+            verify_press_point(located.pid, x, y, stop, deadline)?;
             Ok(format!("dry-run 定位 ({x}, {y})"))
         }
         Action::TypeText { text } => Ok(format!("dry-run 输入 {} 个字符", text.chars().count())),

@@ -91,6 +91,32 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Install jq
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1; then
+            if [ "$RUNNER_OS" = macOS ]; then
+              brew install jq
+            elif [ "$RUNNER_OS" = Windows ]; then
+              choco install jq -y
+            fi
+          fi
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rust-aut") | .version')"
+          fi
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -118,10 +144,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          version_config="$RUNNER_TEMP/tauri-version.conf.json"
+          jq -n --arg version "${{ steps.version.outputs.version }}" \
+            '{package:{version:$version}}' > "$version_config"
           npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --ci \
             --target "${{ matrix.target }}" \
             --config "${{ matrix.config }}" \
+            --config "$version_config" \
             --bundles "${{ matrix.bundles }}"
 
       - name: Create macOS DMG
@@ -151,7 +181,7 @@ jobs:
           bash scripts/patch-macos-ats.sh "$app"
 
           dmg_dir="$bundle_dir/dmg"
-          dmg_path="$dmg_dir/rust-aut_${{ matrix.dmg_arch }}.dmg"
+          dmg_path="$dmg_dir/rust-aut_${{ steps.version.outputs.version }}_${{ matrix.dmg_arch }}.dmg"
           dmg_stage=$(mktemp -d "${RUNNER_TEMP}/rust-aut-dmg.XXXXXX")
           trap 'rm -rf "$dmg_stage"' EXIT
 
