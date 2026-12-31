@@ -326,7 +326,8 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .is_some_and(|value| !value.is_empty());
     (has_identity || target.point.is_some())
         && identity.pid == expected_pid
-        && identity.role == target.role
+        && (identity.role == target.role
+            || (target.role == "AXSecureTextField" && identity.role == "AXTextField"))
         && target
             .subrole
             .as_ref()
@@ -1853,6 +1854,34 @@ mod tests {
             pid: 42,
             role: "AXSecureTextField".to_owned(),
             subrole: None,
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: None,
+            help: None,
+            description: None,
+        };
+        assert!(focus_matches_target(&identity, &target));
+    }
+
+    #[test]
+    fn focus_match_accepts_secure_subrole_identity() {
+        let target = Target {
+            app: Some(AppRef {
+                name: "Safari".to_string(),
+                pid: Some(42),
+                process_start: None,
+                bundle_id: None,
+            }),
+            role: "AXSecureTextField".to_string(),
+            dom_identifier: Some("login-password".to_string()),
+            ..Target::default()
+        };
+        let identity = FocusIdentity {
+            pid: 42,
+            role: "AXTextField".to_string(),
+            subrole: Some("AXSecureTextField".to_string()),
             role_description: None,
             identifier: None,
             title: None,

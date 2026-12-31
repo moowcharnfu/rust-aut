@@ -1098,11 +1098,19 @@ fn path_attributes_match(target: &Target, info: &ElementInfo) -> bool {
         )
 }
 
+fn secure_role_matches(target: &Target, role: &str) -> bool {
+    target.role == "AXUnknown"
+        || target.role == role
+        || (target.role == "AXSecureTextField"
+            && role == "AXTextField"
+            && target.subrole.as_deref() == Some("AXSecureTextField"))
+}
+
 fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     if info.path_truncated {
         return f64::NEG_INFINITY;
     }
-    if target.role != "AXUnknown" && target.role != info.role {
+    if !secure_role_matches(target, &info.role) {
         return f64::NEG_INFINITY;
     }
     if let Some(expected) = &target.identifier {
@@ -1198,7 +1206,20 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
 
 pub fn target_matches(target: &Target, info: &ElementInfo, geo: &GeoReference) -> bool {
     let score = score(target, info, geo);
-    score.is_finite() && score >= 1.0
+    score.is_finite()
+        && score >= 1.0
+        && (info.role == "AXSecureTextField"
+            || is_secure_field(SecureFieldValues::new(
+                &info.role,
+                info.subrole.as_deref().unwrap_or_default(),
+                info.role_description.as_deref().unwrap_or_default(),
+                info.identifier.as_deref().unwrap_or_default(),
+                info.title.as_deref().unwrap_or_default(),
+                info.placeholder.as_deref().unwrap_or_default(),
+                info.dom_identifier.as_deref().unwrap_or_default(),
+                info.help.as_deref().unwrap_or_default(),
+                info.description.as_deref().unwrap_or_default(),
+            )))
 }
 
 pub fn identifier_fallback_target(target: &Target) -> Option<Target> {
@@ -1333,7 +1354,7 @@ fn find_best_with_policy(
         }
         let mut candidate = None;
         if let Some(role) = &readable_role {
-            if target.role == "AXUnknown" || target.role == *role {
+            if secure_role_matches(target, role) {
                 let info = match element_info_for_target(&element, Some(deadline), target, stop) {
                     Ok(info) => info,
                     Err(error) if stale_error(&error) => {

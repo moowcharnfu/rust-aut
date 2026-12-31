@@ -1830,6 +1830,16 @@ mod tests {
         other.identifier = Some("other-password".to_owned());
         assert!(!secret_target_matches(&target, &other, [5.0, 5.0], &geo));
 
+        let mut dual_representation = info.clone();
+        dual_representation.role = "AXTextField".to_owned();
+        dual_representation.subrole = Some("AXSecureTextField".to_owned());
+        assert!(secret_target_matches(
+            &target,
+            &dual_representation,
+            [5.0, 5.0],
+            &geo
+        ));
+
         let mut geometric = target.clone();
         geometric.identifier = None;
         geometric.point = Some([5.0, 5.0]);
