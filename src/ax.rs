@@ -1106,6 +1106,19 @@ fn secure_role_matches(target: &Target, role: &str) -> bool {
             && target.subrole.as_deref() == Some("AXSecureTextField"))
 }
 
+pub fn secure_identity_target(target: &Target) -> Target {
+    let mut normalized = target.clone();
+    if normalized.role == "AXSecureTextField" {
+        normalized.subrole = Some("AXSecureTextField".to_string());
+    }
+    if normalized.identifier.is_none() && normalized.dom_identifier.is_some() {
+        normalized.identifier = normalized.dom_identifier.clone();
+    } else if normalized.dom_identifier.is_none() && normalized.identifier.is_some() {
+        normalized.dom_identifier = normalized.identifier.clone();
+    }
+    normalized
+}
+
 fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     if info.path_truncated {
         return f64::NEG_INFINITY;
@@ -1125,10 +1138,7 @@ fn score(target: &Target, info: &ElementInfo, geo: &GeoReference) -> f64 {
     }
     let effective_subrole = effective_subrole(target);
     if let Some(expected) = effective_subrole {
-        let secure_dual_representation = target.role == "AXSecureTextField"
-            && info.role == "AXTextField"
-            && info.subrole.as_deref() == Some("AXSecureTextField");
-        if info.subrole.as_deref() != Some(expected) && !secure_dual_representation {
+        if info.subrole.as_deref() != Some(expected) {
             return f64::NEG_INFINITY;
         }
     }

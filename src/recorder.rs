@@ -326,8 +326,12 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             .is_some_and(|value| !value.is_empty());
     (has_identity || target.point.is_some())
         && identity.pid == expected_pid
-        && (identity.role == target.role
-            || (target.role == "AXSecureTextField" && identity.role == "AXTextField"))
+        && {
+            let secure_dual_representation = target.role == "AXSecureTextField"
+                && identity.role == "AXTextField"
+                && identity.subrole.as_deref() == Some("AXSecureTextField");
+            identity.role == target.role || secure_dual_representation
+        }
         && (target
             .subrole
             .as_ref()

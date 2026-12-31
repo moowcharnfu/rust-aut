@@ -881,13 +881,8 @@ fn secret_target_matches(
     focus_point: [f64; 2],
     geo: &ax::GeoReference,
 ) -> bool {
-    let mut identity_target = target.clone();
-    if target.identifier.is_none() && target.dom_identifier.is_some() {
-        identity_target.identifier = target.dom_identifier.clone();
-    } else if target.dom_identifier.is_none() && target.identifier.is_some() {
-        identity_target.dom_identifier = target.identifier.clone();
-    }
-    if !ax::target_matches(&identity_target, info, geo) {
+    let secure_identity_target = ax::secure_identity_target(target);
+    if !ax::target_matches(&secure_identity_target, info, geo) {
         return false;
     }
     match (info.point, info.size) {
