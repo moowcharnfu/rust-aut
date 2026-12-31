@@ -144,14 +144,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version_config="$RUNNER_TEMP/tauri-version.conf.json"
-          jq -n --arg version "${{ steps.version.outputs.version }}" \
-            '{package:{version:$version}}' > "$version_config"
+          config_dir="$RUNNER_TEMP/rust-aut-tauri-config"
+          mkdir -p "$config_dir"
+          jq -n --slurpfile platform "${{ matrix.config }}" --arg version "${{ steps.version.outputs.version }}" \
+            '$platform[0] * {package:{version:$version}}' > "$config_dir/tauri.conf.json"
           npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --ci \
             --target "${{ matrix.target }}" \
-            --config "${{ matrix.config }}" \
-            --config "$version_config" \
+            --config "$config_dir/tauri.conf.json" \
             --bundles "${{ matrix.bundles }}"
 
       - name: Create macOS DMG
