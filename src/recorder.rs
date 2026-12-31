@@ -708,8 +708,9 @@ impl ScriptBuilder {
             true
         } else {
             match self.ensure_not_secure(at)? {
-                // 焦点采样不稳定：跳过该次按键，保留此前已录步骤，不记录本键。
-                None => return Ok(()),
+                // 焦点采样不稳定时无法区分普通键与密码键；跳过会让登录脚本
+                // 静默丢失安全字段输入。必须失败，保留整场录制完整性。
+                None => bail!("无法确认按键发生时的稳定焦点，拒绝保存可能不完整的脚本"),
                 Some(secure) => secure,
             }
         };
@@ -809,19 +810,15 @@ impl ScriptBuilder {
         }
     }
 
-    fn ensure_not_secure(&mut self, at: Instant) -> Result<Option<bool>> {
+    fn ensure_not_secure(&mut self, at: Instant) -> Result<bool> {
         #[cfg(test)]
         if self.skip_secure_check {
-            return Ok(Some(false));
+            return Ok(false);
         }
         let tracker = self.focus_tracker.as_ref().context("焦点追踪器未启动")?;
         let Some((identity, secure)) = tracker.status_at(at)? else {
-            // 焦点采样不稳定（按键前后样本不匹配或采样超时）多属可自愈瞬态，
-            // 与点击目标解析失败的容错口径一致：跳过该次按键、保留此前已录步骤，
-            // 而不是中止整场录制丢弃全部成果。上层据此跳过该按键。
             self.flush_text()?;
-            log::warn!("警告：按键焦点采样不稳定，已跳过该次按键，保留此前录制的步骤。");
-            return Ok(None);
+            bail!("无法确认按键发生时的稳定焦点，拒绝保存可能不完整的脚本");
         };
         self.ensure_anchor(&identity, at)?;
         let changed = self
@@ -845,7 +842,7 @@ impl ScriptBuilder {
             );
             self.warned_secure = true;
         }
-        Ok(Some(self.secure_input))
+        Ok(self.secure_input)
     }
 
     fn push_secret_placeholder(&mut self, target: Target, at: Instant) -> Result<()> {
@@ -1743,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn unstable_focus_skips_key_and_preserves_recording() {
+    fn unstable_focus_rejects_incomplete_recording() {
         let at = Instant::now();
         let tracker = FocusTracker {
             history: Arc::new(Mutex::new(vec![
@@ -2042,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn unstable_focus_sample_skips_key_instead_of_aborting() {
+    fn unstable_focus_sample_rejects_key_to_avoid_missing_secret() {
         let at = Instant::now();
         let before = FocusIdentity {
             pid: 1,
@@ -2083,7 +2080,6 @@ mod tests {
             own_pid: 9999,
             ..ScriptBuilder::default()
         };
-        // 旧行为在此 bail 中止整场录制；新行为应跳过该按键、保留已录步骤。
         let result = builder.accept(RawEvent {
             at,
             kind: RawKind::Key {
@@ -2096,10 +2092,9 @@ mod tests {
             },
         });
         assert!(
-            result.is_ok(),
-            "焦点采样不稳定应跳过按键而非中止录制：{result:?}"
+            result.is_err(),
+            "焦点采样不稳定不能静默跳过按键，否则密码输入会丢失：{result:?}"
         );
-        assert!(builder.steps.is_empty(), "被跳过的按键不应写入脚本");
     }
 
     #[test]
