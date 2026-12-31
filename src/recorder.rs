@@ -335,14 +335,18 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
             || (target.role == "AXSecureTextField"
                 && identity.role == "AXTextField"
                 && identity.subrole.as_deref() == Some("AXSecureTextField")))
-        && target
+        && (target
             .identifier
             .as_ref()
             .is_none_or(|expected| identity.identifier.as_ref() == Some(expected))
-        && target
+            || (target.identifier.is_none()
+                && identity.identifier.as_ref() == target.dom_identifier.as_ref()))
+        && (target
             .dom_identifier
             .as_ref()
             .is_none_or(|expected| identity.dom_identifier.as_ref() == Some(expected))
+            || (target.dom_identifier.is_none()
+                && identity.dom_identifier.as_ref() == target.identifier.as_ref()))
         && target
             .title
             .as_ref()
