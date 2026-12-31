@@ -707,12 +707,7 @@ impl ScriptBuilder {
             self.pending_secret_target = None;
             true
         } else {
-            match self.ensure_not_secure(at)? {
-                // 焦点采样不稳定时无法区分普通键与密码键；跳过会让登录脚本
-                // 静默丢失安全字段输入。必须失败，保留整场录制完整性。
-                None => bail!("无法确认按键发生时的稳定焦点，拒绝保存可能不完整的脚本"),
-                Some(secure) => secure,
-            }
+            self.ensure_not_secure(at)?
         };
         if self.suppress_text {
             if secure {
@@ -1773,8 +1768,10 @@ mod tests {
                 chars: Zeroizing::new("x".to_owned()),
             },
         });
-        assert!(result.is_ok(), "焦点不稳定应跳过该键而非中止录制");
-        assert!(builder.steps.is_empty());
+        assert!(
+            result.is_err(),
+            "焦点采样不稳定不能静默跳过按键，否则密码输入会丢失：{result:?}"
+        );
     }
 
     #[test]
