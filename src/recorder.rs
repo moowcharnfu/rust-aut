@@ -332,14 +332,10 @@ fn focus_matches_target(identity: &FocusIdentity, target: &Target) -> bool {
                 && identity.subrole.as_deref() == Some("AXSecureTextField");
             identity.role == target.role || secure_dual_representation
         }
-        && match (target.role.as_str(), target.subrole.as_deref()) {
-            ("AXSecureTextField", Some("AXSecureTextField")) => {
-                identity.role == target.role
-                    || identity.subrole.as_deref() == Some("AXSecureTextField")
-            }
-            (_, Some(expected)) => identity.subrole.as_ref() == Some(&expected.to_string()),
-            (_, None) => true,
-        }
+        && target
+            .subrole
+            .as_ref()
+            .is_none_or(|expected| identity.subrole.as_ref() == Some(expected))
         && target
             .identifier
             .as_ref()
@@ -1883,6 +1879,7 @@ mod tests {
                 bundle_id: None,
             }),
             role: "AXSecureTextField".to_string(),
+            subrole: Some("AXSecureTextField".to_string()),
             dom_identifier: Some("login-password".to_string()),
             ..Target::default()
         };
