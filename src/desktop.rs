@@ -167,6 +167,8 @@ struct DoctorInfo {
     keyboard: bool,
     mouse: bool,
     app_count: usize,
+    /// 非空表示环境存在降级风险（如 Windows 高 DPI），不阻断后续检查。
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -564,12 +566,13 @@ fn main() {
 #[tauri::command]
 async fn doctor_status() -> Result<DoctorInfo, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<DoctorInfo, String> {
+        let mut warnings = Vec::new();
         #[cfg(target_os = "windows")]
         {
             let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
             if scale != 96 {
-                return Err(format!(
-                    "Windows CLI 高 DPI 环境坐标不可靠，请在 PerMonitorV2-aware 进程中运行: DPI={scale}"
+                warnings.push(format!(
+                    "Windows 高 DPI 环境坐标回放可能不可靠，建议在 PerMonitorV2-aware 进程中运行: DPI={scale}"
                 ));
             }
         }
@@ -584,6 +587,7 @@ async fn doctor_status() -> Result<DoctorInfo, String> {
             keyboard,
             mouse,
             app_count,
+            warnings,
         })
     })
     .await

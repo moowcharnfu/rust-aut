@@ -10,8 +10,8 @@ use windows::core::BOOL;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -182,9 +182,7 @@ pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> R
         Instant::now() + Duration::from_secs(5).min(super::remaining_budget(replay_deadline)?);
     loop {
         super::check_progress(stop, replay_deadline)?;
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
+        bring_to_foreground(hwnd);
         if pid_for_hwnd(unsafe { GetForegroundWindow() }) == pid {
             return Ok(());
         }
@@ -192,6 +190,23 @@ pub fn activate(pid: i32, stop: &Arc<AtomicBool>, replay_deadline: Instant) -> R
             bail!("激活应用超时，PID={pid}");
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Windows 前台锁限制：非前台进程直接 SetForegroundWindow 只会闪烁任务栏。
+/// 把当前线程输入队列附加到目标窗口线程后再激活，可绕过前台锁；
+/// 无论结果如何都成对分离，避免输入队列永久串联。
+fn bring_to_foreground(hwnd: HWND) {
+    unsafe {
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let current_thread = GetCurrentThreadId();
+        let attached = target_thread != 0
+            && target_thread != current_thread
+            && AttachThreadInput(current_thread, target_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(current_thread, target_thread, false);
+        }
     }
 }
 

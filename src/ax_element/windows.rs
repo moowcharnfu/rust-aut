@@ -41,6 +41,9 @@ unsafe fn pid_for_element(raw: &IUIAutomationElement, fallback: i32) -> i32 {
 pub struct AXElement {
     raw: IUIAutomationElement,
     pid: i32,
+    /// 应用虚拟根：仅 `from_pid` 构造，自身不对应单个 HWND；读取 AXWindows/
+    /// AXChildren 时按 PID 枚举全部顶层窗口，使多窗口应用的搜索覆盖所有窗口。
+    app_root: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +168,7 @@ unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn window_for_pid(pid: i32) -> Option<HWND> {
+fn windows_for_pid(pid: i32) -> Vec<HWND> {
     let mut windows = Vec::new();
     unsafe {
         let _ = EnumWindows(
@@ -173,10 +176,16 @@ fn window_for_pid(pid: i32) -> Option<HWND> {
             LPARAM(&mut windows as *mut Vec<HWND> as isize),
         );
     }
-    let foreground = unsafe { GetForegroundWindow() };
     windows
         .into_iter()
         .filter(|hwnd| pid_for_hwnd(*hwnd) == pid)
+        .collect()
+}
+
+fn window_for_pid(pid: i32) -> Option<HWND> {
+    let foreground = unsafe { GetForegroundWindow() };
+    windows_for_pid(pid)
+        .into_iter()
         .min_by_key(|hwnd| {
             // 优先级：前台窗口(0) > 有标题且无属主窗口(1) > 其他可见窗口(2)，
             // 避免把无标题工具窗/IME 候选窗当作主窗口选中。
@@ -262,14 +271,24 @@ impl AXElement {
     pub fn system_wide() -> Result<Self, AXError> {
         let uia = automation()?;
         let raw = unsafe { uia.GetRootElement() }?;
-        Ok(Self { raw, pid: 0 })
+        Ok(Self {
+            raw,
+            pid: 0,
+            app_root: None,
+        })
     }
 
     pub fn from_pid(pid: i32) -> Result<Self, AXError> {
         let uia = automation()?;
+        // 虚拟应用根：自身绑定该 PID 的首选窗口（无可见窗口时返回 InvalidUIElement，
+        // 与 macOS/Linux 行为一致），AXWindows/AXChildren 读取时枚举该 PID 全部顶层窗口。
         let hwnd = window_for_pid(pid).ok_or(AXError::InvalidUIElement)?;
         let raw = unsafe { uia.ElementFromHandle(hwnd) }?;
-        Ok(Self { raw, pid })
+        Ok(Self {
+            raw,
+            pid,
+            app_root: Some(pid),
+        })
     }
 
     pub fn from_point(x: f64, y: f64) -> Result<Option<Self>, AXError> {
@@ -281,7 +300,11 @@ impl AXElement {
             })
         }?;
         let pid = unsafe { pid_for_element(&raw, 0) };
-        Ok(Some(Self { raw, pid }))
+        Ok(Some(Self {
+            raw,
+            pid,
+            app_root: None,
+        }))
     }
 
     pub fn set_timeout(&self, _seconds: f64) -> Result<(), AXError> {
@@ -307,6 +330,11 @@ impl AXElement {
     }
 
     pub fn string_attribute(&self, name: &str) -> Result<Option<String>, AXError> {
+        // 虚拟应用根不对应单个 HWND：role 固定为 AXApplication，使共享层按
+        // "应用 → AXWindows" 语义遍历全部顶层窗口，与 macOS/Linux 对齐。
+        if self.app_root.is_some() && matches!(name, "AXRole" | "AXRoleDescription") {
+            return Ok(Some("AXApplication".to_string()));
+        }
         let value = unsafe {
             match name {
                 "AXRole" => Some(role_name(&self.raw)?),
@@ -364,13 +392,21 @@ impl AXElement {
                     let walker = uia.RawViewWalker()?;
                     let raw = walker.GetParentElement(&self.raw)?;
                     let pid = pid_for_element(&raw, self.pid);
-                    Ok(Some(Self { raw, pid }))
+                    Ok(Some(Self {
+                        raw,
+                        pid,
+                        app_root: None,
+                    }))
                 }
                 "AXFocusedUIElement" => {
                     let uia = automation()?;
                     let raw = uia.GetFocusedElement()?;
                     let pid = pid_for_element(&raw, 0);
-                    Ok(Some(Self { raw, pid }))
+                    Ok(Some(Self {
+                        raw,
+                        pid,
+                        app_root: None,
+                    }))
                 }
                 "AXChildren" | "AXWindows" => Err(AXError::AttributeUnsupported(name.to_owned())),
                 _ => Err(AXError::AttributeUnsupported(name.to_owned())),
@@ -381,6 +417,9 @@ impl AXElement {
     pub fn attribute_value_count(&self, name: &str) -> Result<usize, AXError> {
         if name != "AXChildren" && name != "AXWindows" {
             return Err(AXError::AttributeUnsupported(name.to_owned()));
+        }
+        if let Some(pid) = self.app_root {
+            return Ok(windows_for_pid(pid).len());
         }
         let uia = automation()?;
         let walker = unsafe { uia.RawViewWalker() }?;
@@ -405,6 +444,19 @@ impl AXElement {
         if name != "AXChildren" && name != "AXWindows" {
             return Err(AXError::AttributeUnsupported(name.to_owned()));
         }
+        if let Some(pid) = self.app_root {
+            let uia = automation()?;
+            let mut elements = Vec::new();
+            for hwnd in windows_for_pid(pid).into_iter().skip(start).take(count) {
+                let raw = unsafe { uia.ElementFromHandle(hwnd) }?;
+                elements.push(Self {
+                    raw,
+                    pid,
+                    app_root: None,
+                });
+            }
+            return Ok(elements);
+        }
         let uia = automation()?;
         let walker = unsafe { uia.RawViewWalker() }?;
         let mut current = unsafe { walker.GetFirstChildElement(&self.raw) };
@@ -416,6 +468,7 @@ impl AXElement {
                 elements.push(Self {
                     raw: element.clone(),
                     pid,
+                    app_root: None,
                 });
             }
             index += 1;

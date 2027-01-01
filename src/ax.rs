@@ -645,6 +645,9 @@ pub fn focused_element_status() -> Result<Option<(FocusIdentity, bool)>> {
         } else {
             (None, None, None, None, None, None)
         };
+    // AXGroup 不在白名单内：Windows 的 role_name 把所有未识别控件统一映射为
+    // AXGroup，若列入白名单会让任意未知容器跳过 is_secure_field 直接判非密码，
+    // 降低保守性。未知控件走完整关键词检查只增加保守性，不影响匹配。
     let known_non_input = matches!(
         role.as_str(),
         "AXButton"
@@ -654,7 +657,6 @@ pub fn focused_element_status() -> Result<Option<(FocusIdentity, bool)>> {
             | "AXTabGroup"
             | "AXToolbar"
             | "AXScrollArea"
-            | "AXGroup"
             | "AXWebArea"
     );
     let secure = if inspect_input_semantics {
@@ -1015,11 +1017,17 @@ fn application_window_frame(
     window_title: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<Option<WindowFrame>> {
-    // Windows 的 from_pid 直接返回 hwnd 顶层窗口元素（role=AXWindow）而非应用节点，
-    // 其 RawView 子元素是 TitleBar/Client 等 pane，标题与窗口几何都取不到；
-    // 此时 application 自身就是窗口，先按 AXWindowTitle / 自身 frame 判断
+    // Windows 的 from_pid 返回"虚拟应用根"（role=AXApplication），AXWindows 会枚举
+    // 该 PID 全部顶层窗口，因此正常走下方通用路径。此分支仅服务退化场景：
+    // 调用方传入的是裸 AXWindow 元素（非 from_pid 产物）且自身无子节点，
+    // 此时 application 自身就是窗口，按 AXWindowTitle / 自身 frame 判断。
     #[cfg(target_os = "windows")]
     if try_string_attr(application, ROLE)?.as_deref() == Some("AXWindow") {
+        if let Ok(windows) = child_elements(application, "AXApplication", deadline) {
+            if !windows.is_empty() {
+                return application_window_frame_from_windows(&windows, window_title);
+            }
+        }
         let Some(frame) = frame_of(application) else {
             return Ok(None);
         };
@@ -1028,6 +1036,13 @@ fn application_window_frame(
         return Ok(matches.then_some(frame));
     }
     let windows = child_elements(application, "AXApplication", deadline)?;
+    application_window_frame_from_windows(&windows, window_title)
+}
+
+fn application_window_frame_from_windows(
+    windows: &[AXElement],
+    window_title: Option<&str>,
+) -> Result<Option<WindowFrame>> {
     let mut titled = Vec::new();
     let mut all = Vec::new();
     for window in &windows {

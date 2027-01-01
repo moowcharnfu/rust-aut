@@ -468,6 +468,14 @@ fn topmost_pid_at_point(x: f64, y: f64) -> Result<Option<i32>, AXError> {
             .map_err(|error| AXError::Failed(error.to_string()))?
             .reply()
             .map_err(|error| AXError::Failed(error.to_string()))?;
+        // 属性缺失时 X server 不报错而是返回 type_=ATOM_NONE、value 为空。
+        // 若不区分，无 EWMH WM（或无 WM 会话）下会被误报为"该坐标无 AX 元素"，
+        // 掩盖真实原因（窗口管理器不提供 _NET_CLIENT_LIST_STACKING）。
+        if reply.type_ == x11rb::NONE {
+            return Err(AXError::Failed(
+                "窗口管理器未提供 _NET_CLIENT_LIST_STACKING，无法进行坐标命中检测；请使用支持 EWMH 的窗口管理器".to_string(),
+            ));
+        }
         for bytes in reply.value.as_chunks::<4>().0.iter().rev() {
             let window = x11rb::protocol::xproto::Window::from(u32::from_le_bytes(*bytes));
             let attributes = connection

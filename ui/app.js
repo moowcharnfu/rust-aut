@@ -486,6 +486,9 @@ async function checkPermissions() {
       " · 鼠标 " + (info.mouse ? "✓" : "✗") +
       " · 应用 " + info.appCount;
     log("权限检查：AX=" + info.accessibility + "，键盘=" + info.keyboard + "，鼠标=" + info.mouse, ok ? "success" : "warn");
+    for (const warning of info.warnings || []) {
+      log("环境提示：" + warning, "warn");
+    }
   } catch (error) {
     log("权限检查失败：" + error, "error");
   }

@@ -506,14 +506,16 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
     struct XicHandle {
         xlib: Xlib,
         display: *mut x11_dl::xlib::Display,
+        client_window: x11_dl::xlib::Window,
         ic: x11_dl::xlib::XIC,
     }
 
     impl Drop for XicHandle {
         fn drop(&mut self) {
-            // 先销毁 XIC，再关闭 Display，与创建顺序相反；XIM 随 Display 关闭一并释放。
+            // 按创建顺序逆序释放：XIC → 隐藏 client window → Display；XIM 随 Display 关闭一并释放。
             unsafe {
                 (self.xlib.XDestroyIC)(self.ic);
+                (self.xlib.XDestroyWindow)(self.display, self.client_window);
                 (self.xlib.XCloseDisplay)(self.display);
             }
         }
@@ -547,12 +549,51 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
                 unsafe { (xlib.XCloseDisplay)(display) };
                 return;
             }
-            let ic = unsafe { (xlib.XCreateIC)(im) };
-            if ic.is_null() {
+            // XCreateIC 是 C 变参函数：必须以 XNInputStyle/XNClientWindow 名值对传入
+            // 并以 NULL 结尾，否则按未定义的寄存器/栈内容读取，返回值不可预期。
+            // Xutf8LookupString 要求 IC 已绑定 client window，故先建一个 1x1 隐藏
+            // InputOnly 窗口专作绑定目标，不参与事件接收与显示。
+            let client_window = unsafe {
+                let root = (xlib.XDefaultRootWindow)(display);
+                (xlib.XCreateSimpleWindow)(
+                    display,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if client_window == 0 {
                 unsafe { (xlib.XCloseDisplay)(display) };
                 return;
             }
-            slot.replace(XicHandle { xlib, display, ic });
+            let input_style: std::ffi::c_long = x11_dl::xlib::XIMPreeditNothing as std::ffi::c_long
+                | x11_dl::xlib::XIMStatusNothing as std::ffi::c_long;
+            let ic = unsafe {
+                (xlib.XCreateIC)(
+                    im,
+                    x11_dl::xlib::XNInputStyle.as_ptr() as *const std::ffi::c_char,
+                    input_style,
+                    x11_dl::xlib::XNClientWindow.as_ptr() as *const std::ffi::c_char,
+                    client_window,
+                    std::ptr::null::<std::ffi::c_void>(),
+                )
+            };
+            if ic.is_null() {
+                unsafe { (xlib.XDestroyWindow)(display, client_window) };
+                unsafe { (xlib.XCloseDisplay)(display) };
+                return;
+            }
+            slot.replace(XicHandle {
+                xlib,
+                display,
+                client_window,
+                ic,
+            });
         }
 
         let handle = slot.as_ref().expect("XIC 已在上方初始化");
