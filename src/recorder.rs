@@ -509,6 +509,16 @@ impl ScriptBuilder {
                 if let Some(app) = &target.app {
                     self.ensure_launch(app, event.at)?;
                 }
+                // 点击另一个目标意味着安全字段焦点被打断：先把待定的 typeSecret 占位
+                // 补写进脚本，顺序与"用户在字段内打完字再点别处"完全一致。
+                // 同一字段重复点击不补写，由后续 flush 或结束录制统一落一次占位。
+                if self
+                    .pending_secret_target
+                    .as_ref()
+                    .is_some_and(|pending| !same_click_target(pending, &target))
+                {
+                    self.flush_pending_secret_placeholder(event.at)?;
+                }
                 let modifiers = modifiers_from_flags(flags);
                 let secret_target = if should_record_secret_target(&target, button, &modifiers) {
                     Some(target.clone())
@@ -819,6 +829,36 @@ impl ScriptBuilder {
         }
     }
 
+    /// 补写尚未落盘的 typeSecret 占位。
+    ///
+    /// 占位原先只在"字段内收到首个按键"时写入（accept_key 的 pending 分支），但
+    /// macOS 下 Safari/WebKit 对网页密码框启用系统安全输入（EnableSecureEventInput），
+    /// CGEventTap 收不到这些按键；Windows UIA(`CurrentIsPassword`) 与 Linux
+    /// AT-SPI(`PasswordText`) 虽可达，也存在"点击后直接提交"的时序。任一情况下
+    /// 脚本都会静默缺少 typeSecret —— 回放既不弹运行时密码框也不填密码，表单以
+    /// 空密码提交。这里把落盘时机与"是否收到按键"解耦，保证识别到安全字段就一定
+    /// 产出占位。
+    ///
+    /// 代价：只点击密码框、完全不输入也会留下一个占位，回放多弹一次密码框。相比
+    /// 静默丢密码，与 FocusTracker "secure 取两侧并集、宁可多记"的既有口径一致。
+    /// 守卫与 accept_key 待定分支的状态口径保持一致：missing=true 表示该安全字段
+    /// 是被修饰键/右键点击、刻意不生成占位（其按键已被 accept_key 拒绝保存），
+    /// 补写不推翻该决定；has=true 表示占位已写入（push_secret_placeholder 会留下
+    /// pending 供后续按键复用焦点身份），不能再写第二遍。
+    fn flush_pending_secret_placeholder(&mut self, at: Instant) -> Result<()> {
+        if self.missing_secret_placeholder || self.has_secret_placeholder {
+            return Ok(());
+        }
+        let Some(target) = self.pending_secret_target.take() else {
+            return Ok(());
+        };
+        self.push_secret_placeholder(target, at)?;
+        // push_secret_placeholder 会重新挂上 pending（供后续按键复用焦点身份），
+        // 补写路径必须清掉，否则同一次密码输入会在下一个落盘点重复写占位。
+        self.pending_secret_target = None;
+        Ok(())
+    }
+
     fn ensure_not_secure(&mut self, at: Instant) -> Result<bool> {
         #[cfg(test)]
         if self.skip_secure_check {
@@ -1027,6 +1067,10 @@ impl ScriptBuilder {
     }
 
     fn finish(mut self, name: Option<String>) -> Result<Script> {
+        // 录制结束时补写待定占位：覆盖"点击密码框 → 输入（事件被屏蔽）→ 直接停止录制"
+        // 这一没有后续点击打断的路径。
+        let at = self.previous_at.unwrap_or_else(Instant::now);
+        self.flush_pending_secret_placeholder(at)?;
         self.flush_text()?;
         self.flush_scroll()?;
         // 输入法组合输入期间，录制到的仅是组合期原始按键（拼音/罗马字），合成后的
@@ -1934,6 +1978,142 @@ mod tests {
         }
         let serialized = serde_json::to_string(&script).unwrap();
         assert!(!serialized.contains("secret"));
+    }
+
+    fn secure_web_target(name: &str) -> Target {
+        Target {
+            app: Some(AppRef {
+                name: "Safari".to_string(),
+                pid: Some(1),
+                process_start: None,
+                bundle_id: Some("com.apple.Safari".to_string()),
+            }),
+            role: "AXTextField".to_string(),
+            subrole: Some("AXSecureTextField".to_string()),
+            dom_identifier: Some(name.to_string()),
+            point: Some([10.0, 20.0]),
+            ..Target::default()
+        }
+    }
+
+    fn plain_web_target(name: &str) -> Target {
+        Target {
+            app: secure_web_target(name).app,
+            role: "AXTextField".to_string(),
+            dom_identifier: Some(name.to_string()),
+            point: Some([30.0, 40.0]),
+            ..Target::default()
+        }
+    }
+
+    /// 回归（macOS Safari 主场景）：密码框按键被系统安全输入屏蔽，录制端收不到
+    /// 任何 Key 事件。点击安全字段后直接停止录制，脚本仍必须含 typeSecret 占位，
+    /// 否则回放既不弹运行时密码框也不填密码。
+    /// 对照组：去掉 finish 开头的补写后该用例必然失败（脚本里不会有任何步骤）。
+    #[test]
+    fn secure_click_without_keystroke_still_records_type_secret() {
+        let mut builder = ScriptBuilder {
+            skip_secure_check: true,
+            ..ScriptBuilder::default()
+        };
+        // 正常左键点击密码框后的状态：pending 挂起、占位尚未写入。
+        builder.pending_secret_target = Some(secure_web_target("login_password"));
+        builder.suppress_text = true;
+
+        let script = builder.finish(None).unwrap();
+        let secret_steps = script
+            .steps
+            .iter()
+            .filter(|step| matches!(&step.action, Action::TypeSecret { .. }))
+            .count();
+        assert_eq!(
+            secret_steps, 1,
+            "没有任何按键事件时也必须落一次 typeSecret 占位：{script:?}",
+        );
+        script.validate().expect("补写的占位脚本必须通过校验");
+    }
+
+    /// 点击别的控件打断安全字段焦点时，占位要先落盘再记录新的点击，
+    /// 保证步骤顺序为 Click(密码框) → TypeSecret → Click(提交)。
+    #[test]
+    fn pending_secret_flushes_before_next_click_target() {
+        let at = Instant::now();
+        let mut builder = ScriptBuilder {
+            skip_secure_check: true,
+            ..ScriptBuilder::default()
+        };
+        // 模拟"已点击密码框并挂起占位"，随后点击提交按钮（AX 命中在测试内不可用，
+        // 这里直接驱动占位补写与后续步骤的相对顺序）。
+        builder.pending_secret_target = Some(secure_web_target("login_password"));
+        builder.suppress_text = true;
+        builder.flush_pending_secret_placeholder(at).unwrap();
+        builder
+            .push_action(
+                Action::Click {
+                    target: plain_web_target("submit"),
+                    click_count: 1,
+                    button: MouseButton::Left,
+                    modifiers: Vec::new(),
+                },
+                at,
+            )
+            .unwrap();
+
+        let kinds: Vec<&str> = builder
+            .steps
+            .iter()
+            .map(|step| match &step.action {
+                Action::TypeSecret { .. } => "typeSecret",
+                Action::Click { .. } => "click",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["typeSecret", "click"],
+            "占位必须落在后续点击之前"
+        );
+        assert!(
+            builder.pending_secret_target.is_none(),
+            "补写后必须清空待定目标，避免重复落占位"
+        );
+    }
+
+    /// 占位已落盘后，安全字段内的编辑键（退格/方向键）继续被抑制，
+    /// 避免出现"先填密码再删改"的回放语义。
+    #[test]
+    fn edit_keys_stay_suppressed_after_flushed_placeholder() {
+        let at = Instant::now();
+        let mut builder = ScriptBuilder {
+            skip_secure_check: true,
+            skip_secret_focus_check: true,
+            ..ScriptBuilder::default()
+        };
+        builder.secure_identity = Some(FocusIdentity {
+            pid: 1,
+            role: "AXTextField".to_string(),
+            subrole: Some("AXSecureTextField".to_string()),
+            role_description: None,
+            identifier: None,
+            title: None,
+            placeholder: None,
+            dom_identifier: Some("login_password".to_string()),
+            help: None,
+            description: None,
+        });
+        builder.pending_secret_target = Some(secure_web_target("login_password"));
+        builder.suppress_text = true;
+        builder.flush_pending_secret_placeholder(at).unwrap();
+        let steps_after_flush = builder.steps.len();
+
+        builder
+            .accept_key(51, None, 0, Zeroizing::new(String::new()), at)
+            .unwrap();
+        assert_eq!(
+            builder.steps.len(),
+            steps_after_flush,
+            "退格等编辑键不应记录成独立 Key 步骤"
+        );
     }
 
     #[test]
