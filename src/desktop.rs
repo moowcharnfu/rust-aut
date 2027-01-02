@@ -566,7 +566,10 @@ fn main() {
 #[tauri::command]
 async fn doctor_status() -> Result<DoctorInfo, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<DoctorInfo, String> {
+        #[cfg(target_os = "windows")]
         let mut warnings = Vec::new();
+        #[cfg(not(target_os = "windows"))]
+        let warnings = Vec::new();
         #[cfg(target_os = "windows")]
         {
             let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
