@@ -555,17 +555,7 @@ fn lookup_key_char(keycode: u32, modifiers: u32) -> String {
             // InputOnly 窗口专作绑定目标，不参与事件接收与显示。
             let client_window = unsafe {
                 let root = (xlib.XDefaultRootWindow)(display);
-                (xlib.XCreateSimpleWindow)(
-                    display,
-                    root,
-                    0,
-                    0,
-                    1,
-                    1,
-                    0,
-                    0,
-                    0,
-                )
+                (xlib.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0)
             };
             if client_window == 0 {
                 unsafe { (xlib.XCloseDisplay)(display) };

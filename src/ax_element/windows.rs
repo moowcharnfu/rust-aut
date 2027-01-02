@@ -184,23 +184,21 @@ fn windows_for_pid(pid: i32) -> Vec<HWND> {
 
 fn window_for_pid(pid: i32) -> Option<HWND> {
     let foreground = unsafe { GetForegroundWindow() };
-    windows_for_pid(pid)
-        .into_iter()
-        .min_by_key(|hwnd| {
-            // 优先级：前台窗口(0) > 有标题且无属主窗口(1) > 其他可见窗口(2)，
-            // 避免把无标题工具窗/IME 候选窗当作主窗口选中。
-            if *hwnd == foreground {
-                0
+    windows_for_pid(pid).into_iter().min_by_key(|hwnd| {
+        // 优先级：前台窗口(0) > 有标题且无属主窗口(1) > 其他可见窗口(2)，
+        // 避免把无标题工具窗/IME 候选窗当作主窗口选中。
+        if *hwnd == foreground {
+            0
+        } else {
+            let ownerless = unsafe { GetWindow(*hwnd, GW_OWNER).is_err() };
+            let untitled = unsafe { GetWindowTextLengthW(*hwnd) } == 0;
+            if ownerless && !untitled {
+                1
             } else {
-                let ownerless = unsafe { GetWindow(*hwnd, GW_OWNER).is_err() };
-                let untitled = unsafe { GetWindowTextLengthW(*hwnd) } == 0;
-                if ownerless && !untitled {
-                    1
-                } else {
-                    2
-                }
+                2
             }
-        })
+        }
+    })
 }
 
 fn window_title(element: &IUIAutomationElement) -> Option<String> {

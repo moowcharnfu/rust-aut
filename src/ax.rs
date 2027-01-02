@@ -1045,7 +1045,7 @@ fn application_window_frame_from_windows(
 ) -> Result<Option<WindowFrame>> {
     let mut titled = Vec::new();
     let mut all = Vec::new();
-    for window in &windows {
+    for window in windows {
         let Some(frame) = frame_of(window) else {
             continue;
         };
